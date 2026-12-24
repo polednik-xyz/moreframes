@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+.impeccable/
+.claude/
+.env
+*.part
+*.log
+*.mp4
+*.mov
+*.mkv
+*.zip

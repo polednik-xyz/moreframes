@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="cs">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Plynule</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #161514; --panel: #211f1d; --raise: #2d2a27; --line: #3b3733;
+    --text: #f6f2ec; --muted: #aca49a; --accent: #ffb01f; --on-accent: #1d1300; --bad: #ff9583;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --bg: #f1eeea; --panel: #fff; --raise: #e8e3dc; --line: #d5cec5;
+      --text: #1c1a18; --muted: #655e56; --accent: #b35c00; --on-accent: #fff; --bad: #b3261e;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  [hidden] { display: none !important; }
+  body {
+    height: 100vh; padding: 20px; background: var(--bg); color: var(--text); overflow: hidden;
+    font: 400 15px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    user-select: none; cursor: default;
+  }
+  h1, .big { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; font-weight: 600; letter-spacing: -.035em; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .muted { color: var(--muted); }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+
+  button {
+    font: inherit; font-weight: 600; line-height: 1; color: var(--text); background: var(--raise);
+    border: 0; border-radius: 999px; padding: 0 24px; height: 52px; cursor: pointer;
+    transition: transform .15s, filter .15s;
+  }
+  button:hover { filter: brightness(1.1); }
+  button:active { transform: scale(.98); }
+  .primary { background: var(--accent); color: var(--on-accent); }
+
+  /* no clip yet */
+  #empty {
+    height: 100%; border-radius: 32px; background: var(--panel); padding: 44px;
+    display: flex; flex-direction: column; justify-content: space-between; align-items: flex-start;
+  }
+  #empty h1 { font-size: clamp(64px, 16vw, 124px); line-height: 1.04; word-spacing: .1em; }
+  #empty .foot { width: 100%; display: grid; gap: 28px; }
+  #empty .row { display: flex; align-items: center; gap: 20px; }
+
+  /* clip loaded */
+  #clip { height: 100%; display: flex; flex-direction: column; gap: 20px; }
+  #stage { flex: 1; min-height: 0; border-radius: 28px; overflow: hidden; background: #0b0a0a center / contain no-repeat; position: relative; }
+  #stage.loading { background: var(--panel); }
+  #stage.loading::after {
+    content: ""; position: absolute; inset: 0; animation: sweep 1.2s infinite;
+    background: linear-gradient(90deg, transparent, var(--raise), transparent); translate: -100%;
+  }
+  @keyframes sweep { to { translate: 100%; } }
+  .file { display: flex; gap: 16px; align-items: center; justify-content: space-between; }
+  .file > div { min-width: 0; }
+  .file b { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .file button { height: 40px; padding: 0 18px; flex: none; }
+
+  #panel { border-radius: 28px; background: var(--panel); padding: 24px; display: grid; gap: 20px; }
+  .headline { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+  .big { font-size: 56px; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .big small { font-size: 22px; letter-spacing: -.02em; font-weight: 500; }
+  .headline p { text-align: right; text-wrap: balance; }
+  .headline p b { color: var(--accent); }
+
+  fieldset { border: 0; padding: 0; display: flex; gap: 6px; background: var(--bg); border-radius: 999px; padding: 6px; }
+  fieldset label { flex: 1; min-width: 0; }
+  fieldset label span, #custom {
+    display: grid; place-items: center; height: 42px; border-radius: 999px; font-weight: 600;
+    font-variant-numeric: tabular-nums; cursor: pointer; transition: background .15s;
+  }
+  fieldset label:hover span { background: var(--raise); }
+  fieldset :checked + span { background: var(--text) !important; color: var(--bg); }
+  fieldset :disabled + span { color: var(--muted); opacity: .45; cursor: not-allowed; background: none !important; }
+  fieldset :focus-visible + span { outline: 3px solid var(--accent); outline-offset: 2px; }
+  #custom {
+    display: block; place-items: normal; width: 100%; padding: 0; border: 0; background: none; color: var(--text); text-align: center; cursor: text;
+    font: inherit; font-weight: 600; user-select: text;
+  }
+  #custom::placeholder { color: var(--muted); opacity: 1; }
+  #custom:hover { background: var(--raise); }
+  #custom.on { background: var(--text); color: var(--bg); }
+
+  .actions { display: flex; gap: 10px; }
+  .actions .primary { flex: 1; }
+  #message { color: var(--bad); }
+  #toast {
+    position: fixed; left: 50%; bottom: 32px; translate: -50%; background: var(--text); color: var(--bg);
+    border-radius: 999px; padding: 14px 24px; font-weight: 600; white-space: nowrap;
+  }
+
+  /* half a second of video: tall = original frame, short = generated */
+  .ticks { display: flex; align-items: flex-end; justify-content: space-between; height: 40px; }
+  .ticks i { width: 4px; border-radius: 4px; background: var(--accent); height: 45%; animation: grow .35s backwards; transition: opacity .2s; }
+  .ticks i.real { background: var(--text); height: 100%; }
+  .ticks i.wait { opacity: .22; }
+  @keyframes grow { from { transform: scaleY(0); } }
+  .ticks i { transform-origin: bottom; }
+
+  #drop { position: fixed; inset: 10px; border-radius: 34px; border: 4px solid var(--accent); pointer-events: none; }
+  @media (max-width: 640px) { .big { font-size: 44px; } #empty { padding: 32px; } }
+  @media (prefers-reduced-motion: reduce) { *, ::after { animation: none !important; transition: none !important; } }
+</style>
+
+<main id="empty">
+  <h1>Hoď sem<br>klip.</h1>
+  <div class="foot">
+    <div class="ticks" aria-hidden="true"></div>
+    <div class="row">
+      <button class="primary" data-pick>Vybrat soubor</button>
+      <p class="muted">Dopočítá chybějící snímky,<br>ať je pohyb plynulejší.</p>
+    </div>
+  </div>
+</main>
+
+<main id="clip" hidden>
+  <div id="stage"></div>
+  <div class="file">
+    <div><b id="name"></b><span class="muted" id="meta">Načítám…</span></div>
+    <button data-pick id="change">Jiný klip</button>
+  </div>
+  <section id="panel" aria-label="Převod">
+    <div class="headline">
+      <div class="big" id="headline"></div>
+      <p class="muted" id="detail"></p>
+    </div>
+    <div class="ticks" id="track" aria-hidden="true"></div>
+    <fieldset id="rates"><legend class="sr">Cílový počet snímků za sekundu</legend></fieldset>
+    <p id="message" role="alert" hidden></p>
+    <div class="actions" id="actions"></div>
+  </section>
+</main>
+<div id="drop" hidden></div>
+<div id="toast" role="alert" hidden></div>
+<div id="live" class="sr" aria-live="polite"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const MAX = 240;
+let clip = null, fps = 60, view = "empty", asked = 0;
+
+const num = (n, digits = 0) => n.toLocaleString("cs", { maximumFractionDigits: digits });
+const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+/* Which output frames are original ones? Same rule as SNAP in engine.py. */
+function pattern(src, dst, count) {
+  const ntsc = Math.abs(src - Math.round(src)) > 0.01 ? 1000 / 1001 : 1;
+  return Array.from({ length: count }, (_, k) => {
+    const t = (k * src / (dst * ntsc)) % 1;
+    return t < 0.02 || t > 0.98;
+  });
+}
+function drawTicks(el, src, dst) {
+  el.replaceChildren(...pattern(src, dst, Math.round(dst / 2) + 1).map((real, i) => {
+    const tick = document.createElement("i");
+    if (real) tick.className = "real";
+    tick.style.animationDelay = `${i * 6}ms`;
+    if (dst > 150) tick.style.width = "2px";
+    return tick;
+  }));
+}
+
+function buttons(...list) {
+  $("actions").replaceChildren(...list.map(([text, run, primary]) => {
+    const b = document.createElement("button");
+    b.textContent = text; b.onclick = run; if (primary) b.className = "primary";
+    return b;
+  }));
+}
+function show(next) {
+  view = next;
+  $("empty").hidden = next !== "empty"; $("clip").hidden = next === "empty";
+  $("panel").style.visibility = next === "loading" ? "hidden" : "";
+  $("rates").hidden = next !== "ready"; $("change").hidden = next === "running";
+  $("message").hidden = true;
+}
+function toast(text) {
+  $("toast").textContent = text; $("toast").hidden = false;
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => $("toast").hidden = true, 5000);
+}
+
+function drawRates() {
+  const src = clip.fps, twice = Math.round(src * 2);
+  const list = [...new Set([...(twice < 60 ? [twice] : []), 60, 90, 120, 144, 240])];
+  $("rates").querySelectorAll("label").forEach(l => l.remove());
+  for (const r of list) {
+    const label = document.createElement("label"), input = document.createElement("input"), span = document.createElement("span");
+    input.type = "radio"; input.name = "fps"; input.value = r; input.className = "sr";
+    input.disabled = r < src + 1; input.checked = r === fps;
+    input.onchange = () => { $("custom").value = ""; choose(r); };
+    span.textContent = r; label.append(input, span); $("rates").append(label);
+  }
+  const label = document.createElement("label"), custom = document.createElement("input");
+  Object.assign(custom, { id: "custom", type: "text", inputMode: "numeric", maxLength: 3, placeholder: "Jiné" });
+  custom.setAttribute("aria-label", "Jiný počet snímků za sekundu");
+  custom.oninput = () => {
+    $("rates").querySelectorAll(":checked").forEach(x => x.checked = false);
+    choose(Number(custom.value));
+  };
+  label.append(custom); $("rates").append(label);
+}
+
+function choose(value) {
+  fps = value;
+  const low = Math.ceil(clip.fps + 1), ok = Number.isInteger(fps) && fps >= low && fps <= MAX;
+  $("custom").classList.toggle("on", !!$("custom").value);
+  $("message").hidden = ok; $("message").textContent = `Zadej celé číslo od ${low} do ${MAX}.`;
+  $("actions").firstChild.disabled = !ok; $("actions").firstChild.style.opacity = ok ? "" : .4;
+  if (!ok) return;
+  $("headline").innerHTML = `${num(clip.fps, 2)} → ${fps} <small>fps</small>`;
+  const all = pattern(clip.fps, fps, fps), made = all.filter(real => !real).length;
+  $("detail").innerHTML = `<b>${made}</b> z ${fps} snímků každé sekundy bude dopočítaných`;
+  drawTicks($("track"), clip.fps, fps);
+}
+
+function ready() {
+  show("ready"); drawRates();
+  buttons(["Převést", convert, true]);
+  choose(fps);
+}
+
+async function openClip(path) {
+  if (view === "running" || !path) return;
+  const turn = ++asked;
+  $("toast").hidden = true;
+  $("stage").style.backgroundImage = ""; $("stage").classList.add("loading");
+  $("name").textContent = path.split(/[\\/]/).pop(); $("meta").textContent = "Načítám…";
+  show("loading");
+  const info = await pywebview.api.open(path);
+  if (turn !== asked) return;
+  $("stage").classList.remove("loading");
+  if (info.error || info.fps > MAX - 1) {
+    clip = null; show("empty");
+    return toast(info.error || `Tenhle klip už má ${num(info.fps)} fps, víc nepřidám.`);
+  }
+  clip = info;
+  fps = [60, 120, 144, MAX].find(r => r >= clip.fps * 1.5) ?? MAX;
+  $("stage").style.backgroundImage = `url(${clip.poster})`; $("name").textContent = clip.name;
+  $("meta").textContent = `${clip.width} × ${clip.height}, ${num(clip.fps, 2)} fps, ${clock(clip.duration)}`;
+  ready();
+}
+
+async function convert() {
+  show("running");
+  buttons(["Zrušit", async () => { $("detail").textContent = "Ruším…"; await pywebview.api.cancel(); }]);
+  $("actions").firstChild.focus();
+  $("headline").innerHTML = "0 <small>%</small>"; $("detail").textContent = "Připravuju grafiku…";
+  $("live").textContent = "Převod začal.";
+  const ticks = [...$("track").children]; ticks.forEach(t => t.classList.add("wait"));
+  await pywebview.api.start(fps);
+  for (;;) {
+    const s = await pywebview.api.status();
+    if (s.state !== "running") return finish(s);
+    $("headline").innerHTML = `${Math.floor(s.progress * 100)} <small>%</small>`;
+    ticks.forEach((t, i) => t.classList.toggle("wait", i >= s.progress * ticks.length));
+    if (s.eta !== null && $("detail").textContent !== "Ruším…") $("detail").textContent = `Zbývá ${clock(Math.ceil(s.eta))}`;
+    await new Promise(r => setTimeout(r, 200));
+  }
+}
+
+function finish(s) {
+  if (s.state === "done") {
+    show("done");
+    [...$("track").children].forEach(t => t.classList.remove("wait"));
+    $("headline").textContent = "Hotovo";
+    $("detail").textContent = `Uloženo vedle originálu jako ${s.output.split("\\").pop()}`;
+    buttons(["Přehrát", () => pywebview.api.play(), true], ["Ukázat ve složce", () => pywebview.api.reveal()], ["Jiné fps", ready]);
+    $("actions").firstChild.focus(); $("live").textContent = "Převod je hotový.";
+  } else {
+    ready();
+    if (s.state === "error") { $("message").textContent = s.message; $("message").hidden = false; }
+  }
+}
+
+document.querySelectorAll("[data-pick]").forEach(b => b.onclick = async () => openClip(await pywebview.api.pick()));
+let depth = 0;
+addEventListener("dragenter", e => { e.preventDefault(); depth++; $("drop").hidden = view === "running"; });
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("dragleave", () => { if (!--depth) $("drop").hidden = true; });
+addEventListener("drop", e => { e.preventDefault(); depth = 0; $("drop").hidden = true; }, true);
+addEventListener("pywebviewready", async () => openClip(await pywebview.api.initial()));
+drawTicks(document.querySelector("#empty .ticks"), 24, 120);
+</script>
+</html>
