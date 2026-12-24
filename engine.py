@@ -262,6 +262,29 @@ def flash_mask(a, b):
     return F.avg_pool2d(m, 5, 1, 2), rest.item()
 
 
+def calm_only(mask, changed):
+    """The spots of `mask` that switch on their own, while the picture right around them stays the same.
+
+    A video that shows every picture twice stands still before and after each change, so there everything that
+    moves looks like a switch. A letter changes alone, an arm changes together with what is next to it.
+    """
+    import torch
+    import torch.nn.functional as F
+    # Number the spots on a grid of 4 pixels: every cell takes the highest number among its neighbours.
+    spots = F.max_pool2d(mask, 4)
+    number = (torch.arange(spots.numel(), device=mask.device).reshape(spots.shape) + 1) * spots
+    while True:
+        spread = F.max_pool2d(number, 3, 1, 1) * spots
+        if torch.equal(spread, number):
+            break
+        number = spread
+    around = (F.max_pool2d(number, 9, 1, 4) * (1 - spots)).long().flatten()
+    share = F.avg_pool2d(changed.float(), 4).flatten()
+    total = torch.bincount(around, share, spots.numel() + 1) / torch.bincount(around, minlength=spots.numel() + 1)
+    calm = (total < 0.1)[number.long()] * spots
+    return F.interpolate(calm, mask.shape[-2:])
+
+
 def switch_mask(before, a, b, after):
     """The area that switches between a and b instead of moving, or None: a typed letter, a word replaced by another.
 
@@ -291,7 +314,8 @@ def switch_mask(before, a, b, after):
     # A window that also holds the letter typed just before does not stand still, so add what is left of this one,
     # and whatever stays the same around it, because the model smears that too.
     stays = (a - b).abs() < 10
-    nearby = F.max_pool2d(mask, (9, 41), 1, (4, 20))
+    mask = calm_only(mask, (a - b).abs() > 20)
+    nearby = F.max_pool2d(mask, 41, 1, 20)
     return torch.maximum(mask, F.max_pool2d((bright + stays) * nearby, 9, 1, 4))
 
 

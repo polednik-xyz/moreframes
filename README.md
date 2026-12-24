@@ -57,9 +57,9 @@ Measured on a GeForce RTX 5060 Ti in a PC that was also running other programs.
 
 | Clip | Result | Time | File size (AV1) |
 |---|---|---|---|
-| 1920 × 1080, 23.976 fps, 0:51 | 60 fps | 1 min 12 s | 34 MB |
-| 1920 × 1080, 23.976 fps, 0:51 | 120 fps | 2 min 11 s | 52 MB |
-| 2842 × 2160, 23.976 fps, 3:43 (WebM) | 60 fps | 8 min 12 s | 372 MB |
+| 1920 × 1080, 23.976 fps, 0:51 | 60 fps | 1 min 9 s | 34 MB |
+| 1920 × 1080, 23.976 fps, 0:51 | 120 fps | 2 min 10 s | 52 MB |
+| 2842 × 2160, 23.976 fps, 3:43 (WebM) | 60 fps | 7 min 1 s | 372 MB |
 
 Both are music videos with many flashes. Held frames take less time than generated ones (14 % of the new frames in the first clip, 6 % in the second), so calmer footage takes longer.
 
@@ -89,7 +89,7 @@ This is one clip, and the differences are small: MoreFrames was closer than RIFE
 ## Limits
 
 - It does not remove noise or compression that is already in the source video.
-- A letter that appears right after a cut can be smeared for one or two frames.
+- A letter that appears right after a cut, or a word that changes in front of a moving picture, can be smeared for one or two frames.
 - Very fast motion can still smear, as with every frame generation method.
 
 The reasons behind the technical choices are in [docs/decisions.md](docs/decisions.md).
