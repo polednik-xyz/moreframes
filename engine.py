@@ -6,11 +6,12 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import namedtuple
 from fractions import Fraction
 from pathlib import Path
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-LOG = Path.home() / ".plynule" / "ffmpeg.log"
+LOG = Path.home() / ".moreframes" / "ffmpeg.log"
 FFPROBE = shutil.which("ffprobe") or "ffprobe"
 _sibling = Path(FFPROBE).with_name("ffmpeg.exe")
 FFMPEG = str(_sibling) if _sibling.exists() else "ffmpeg"
@@ -22,6 +23,8 @@ SD, HD, UHD = (0.299, 0.114), (0.2126, 0.0722), (0.2627, 0.0593)
 MATRICES = {"bt709": HD, "smpte170m": SD, "bt470bg": SD, "bt2020nc": UHD}
 MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac"}
 SNAP = 0.02  # closer than this to a real frame: use the real frame
+CODECS = ("av1", "h264")
+Frame = namedtuple("Frame", "raw rgb thumb")  # bytes from ffmpeg, the model's input, a small brightness picture
 
 
 class Failed(Exception):
@@ -40,7 +43,7 @@ def probe(path):
     v = next((s for s in streams if s["codec_type"] == "video" and not s["disposition"].get("attached_pic")), None)
     duration = float((v or {}).get("duration") or data.get("format", {}).get("duration") or 0)
     if not v or not duration or v.get("avg_frame_rate", "0/0").startswith("0"):
-        raise Failed("Tohle není video, které umím přečíst.")
+        raise Failed("This file is not a video I can read.")
 
     avg, nominal = Fraction(v["avg_frame_rate"]), Fraction(v["r_frame_rate"])
     fps = nominal if abs(nominal - avg) < avg * Fraction(1, 50) else avg
@@ -52,7 +55,10 @@ def probe(path):
     turn = next((d["rotation"] for d in v.get("side_data_list", []) if "rotation" in d), 0)
     if abs(round(turn)) % 180 == 90:  # ffmpeg turns phone clips upright while decoding
         w, h, sar = h, w, "/".join(reversed(sar.split("/")))
+    fmt = data.get("format", {})
     return {
+        "codec": v.get("codec_name", "?"), "pix_fmt": v.get("pix_fmt", "?"), "size": int(fmt.get("size", 0)),
+        "bit_rate": int(v.get("bit_rate") or fmt.get("bit_rate") or 0),
         "path": str(path), "width": w // 2 * 2, "height": h // 2 * 2, "fps": fps, "duration": duration,
         "sar": None if sar in ("1/1", "0/1", "1/0", "N/A") else sar,
         "ten_bit": "10" in v.get("pix_fmt", "") or "12" in v.get("pix_fmt", ""),
@@ -86,6 +92,12 @@ def output_path(path, wanted):
     return out
 
 
+def output_codec(info, rate, codec):
+    """H.264 plays everywhere, but stops at 8 bits and about 4K60. Past that, HEVC takes its place."""
+    big = max(info["width"], info["height"]) > 4096 or info["width"] * info["height"] * rate > 4096 * 2176 * 60
+    return "hevc" if codec == "h264" and (info["ten_bit"] or big) else codec
+
+
 def pixel_format(info):
     return "yuv420p10le" if info["ten_bit"] else "yuv420p"
 
@@ -98,11 +110,10 @@ def decode_command(info):
             "-vf", f"{vf},format={pixel_format(info)}", "-f", "rawvideo", "-"]
 
 
-def encode_command(info, rate, out):
+def encode_command(info, rate, out, codec="av1"):
     w, h = info["width"], info["height"]
-    # H.264 plays everywhere, but stops at 8-bit and about 4K60.
-    hevc = info["ten_bit"] or max(w, h) > 4096 or w * h * rate > 4096 * 2176 * 60
-    video = ["-c:v", "hevc_nvenc", "-tag:v", "hvc1"] if hevc else ["-c:v", "h264_nvenc"]
+    video = {"av1": ["-c:v", "av1_nvenc", "-cq", "30"], "h264": ["-c:v", "h264_nvenc", "-cq", "23"],
+             "hevc": ["-c:v", "hevc_nvenc", "-tag:v", "hvc1", "-cq", "23"]}[output_codec(info, rate, codec)]
     audio = "copy" if set(info["audio"]) <= MP4_AUDIO else "aac"
     names = {"color_space": "colorspace", "color_primaries": "color_primaries", "color_transfer": "color_trc"}
     vf = "setparams=" + ":".join(["range=tv", *(f"{names[k]}={v}" for k, v in info["tags"].items())])
@@ -112,7 +123,7 @@ def encode_command(info, rate, out):
         vf += f",setsar={info['sar']}"
     return [FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", pixel_format(info), "-s", f"{w}x{h}",
             "-r", str(rate), "-i", "-", "-i", info["path"], "-map", "0:v", "-map", "1:a?", "-map_metadata", "1",
-            "-vf", vf, *video, "-preset", "p6", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-spatial-aq", "1",
+            "-vf", vf, *video, "-preset", "p6", "-rc", "vbr", "-b:v", "0", "-spatial-aq", "1",
             "-c:a", audio, *(["-b:a", "256k"] if audio == "aac" else []),
             "-movflags", "+faststart", "-f", "mp4", str(out)]
 
@@ -129,6 +140,16 @@ class Colors:
         self.kr, self.kb = info["matrix"]
         self.dtype, self.unit = ("uint16", 4) if info["ten_bit"] else ("uint8", 1)
         self.size = self.w * self.h * 3 // 2 * (2 if info["ten_bit"] else 1)
+
+    def thumb(self, raw):
+        """Brightness of the frame in 0-255, shrunk so that the short side is 90 pixels."""
+        import numpy as np
+        import torch
+        import torch.nn.functional as F
+        y = torch.from_numpy(np.frombuffer(raw, self.dtype, self.w * self.h).astype(self.dtype)).cuda().float()
+        scale = 90 / min(self.w, self.h)
+        size = max(1, round(self.h * scale)), max(1, round(self.w * scale))
+        return F.interpolate(y.view(1, 1, self.h, self.w) / self.unit, size, mode="area")
 
     def to_rgb(self, raw):
         import numpy as np
@@ -152,16 +173,106 @@ class Colors:
         y = self.kr * r + (1 - self.kr - self.kb) * g + self.kb * b
         c = F.avg_pool2d(torch.stack(((b - y) / (2 - 2 * self.kb), (r - y) / (2 - 2 * self.kr)))[None], 2)
         flat = torch.cat(((y * 219 + 16).flatten(), (c * 224 + 128).flatten()))
-        return (flat * self.unit).round().cpu().numpy().astype(self.dtype).tobytes()
+        return (flat * self.unit).round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
+
+    def keep(self, original, generated, mask):
+        """The generated frame with the original pixels where `mask` is 1."""
+        import numpy as np
+        import torch
+        import torch.nn.functional as F
+        a, b = (torch.from_numpy(np.frombuffer(x, self.dtype).astype(self.dtype)).cuda().float() for x in (original, generated))
+        y, c = (F.interpolate(mask, size, mode="bilinear").flatten() for size in ((self.h, self.w), (self.h // 2, self.w // 2)))
+        m = torch.cat((y, c, c))
+        return (a * m + b * (1 - m)).round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
+
+
+def camera_shift(a, b):
+    """How far the whole picture moved between two thumbs, in pixels (down, right)."""
+    import torch
+    h, w = a.shape[-2:]
+    spectrum = torch.fft.rfft2(b - b.mean()) * torch.fft.rfft2(a - a.mean()).conj()
+    peak = torch.fft.irfft2(spectrum / (spectrum.abs() + 1e-6), (h, w)).flatten().argmax().item()
+    dy, dx = divmod(peak, w)
+    return (dy - h if dy > h // 2 else dy), (dx - w if dx > w // 2 else dx)
+
+
+def is_flash(a, b):
+    """True when the picture jumps between dark and light in a way that movement cannot explain.
+
+    The model turns a blinking title or a strobe into a half-visible smear, and its own cut detection
+    misses many of them. A pixel counts as jumping when it is brighter or darker than everything near
+    the same place in the other frame. A fast pan would look the same, so a hit is checked once more
+    with the frames lined up. Takes two `Colors.thumb` results.
+    """
+    if not jumps(a, b):
+        return False
+    h, w = a.shape[-2:]
+    dy, dx = camera_shift(a, b)
+    if not (dy or dx) or abs(dy) > h * 0.4 or abs(dx) > w * 0.4:
+        return True
+    return jumps(a[..., max(0, -dy):h - max(0, dy), max(0, -dx):w - max(0, dx)],
+                 b[..., max(0, dy):h - max(0, -dy), max(0, dx):w - max(0, -dx)])
+
+
+def jump_maps(a, b):
+    """How much brighter or darker each pixel is than everything near it in the other thumb, both ways."""
+    import torch
+    import torch.nn.functional as F
+    near = {"kernel_size": 11, "stride": 1, "padding": 5}
+
+    def jump(x, y):
+        return torch.maximum(y - F.max_pool2d(x, **near), -F.max_pool2d(-x, **near) - y)
+
+    return jump(a, b), jump(b, a)
+
+
+def jumps(a, b):
+    both = jump_maps(a, b)
+    hard = max((j > 90).float().mean().item() for j in both)  # a small area, strongly: a title
+    soft = max((j > 30).float().mean().item() for j in both)  # a large area, less strongly: a strobe
+    blank = min((x.max() - x.min()).item() for x in (a, b)) < 12  # something appears from an empty frame
+    return hard > 0.008 or soft > (0.01 if blank else 0.1)
+
+
+def flash_mask(a, b):
+    """The area that jumps between two thumbs, grown so that whole words are inside, and how much the rest differs."""
+    import torch
+    import torch.nn.functional as F
+    close = {"kernel_size": (9, 31), "stride": 1}
+    # One word replacing another puts white letters next to white letters, which does not count as a jump.
+    swap = ((a - b).abs() > 90) & (torch.maximum(a, b) > 220)
+    m = F.max_pool2d(((torch.maximum(*jump_maps(a, b)) > 20) | swap).float(), padding=(4, 15), **close)
+    m = -F.max_pool2d(-F.pad(m, (15, 15, 4, 4), value=1.0), **close)
+    m = F.max_pool2d(m, 7, 1, 3)
+    rest = ((a - b).abs() * (1 - m)).sum() / (1 - m).sum().clamp(min=1)
+    return F.avg_pool2d(m, 5, 1, 2), rest.item()
+
+
+def flash_source(near, partner, across):
+    """What to generate from next to a flash, so that the picture keeps moving and only the flash switches.
+
+    `near` is the closest original frame, `partner` the frame beyond the flash and `across` the frame on the
+    other side of it. Returns the frame to pair with `near` and the area where `near` has to stay, or None
+    when nothing fits, as at a cut.
+    """
+    if (near.thumb.max() - near.thumb.min()).item() < 12:  # an empty picture has no motion
+        return None
+    if partner and not is_flash(near.thumb, partner.thumb):
+        mask, _ = flash_mask(near.thumb, partner.thumb)
+        if mask.mean().item() < 0.35:
+            return partner, mask
+    mask, rest = flash_mask(near.thumb, across.thumb)
+    return (across, mask) if mask.mean().item() < 0.35 and rest < 3 else None
 
 
 class Job:
     """One conversion running in its own thread; read `status()` for progress."""
 
-    def __init__(self, info, wanted):
-        self.info, self.wanted = info, wanted
+    def __init__(self, info, wanted, codec="av1"):
+        self.info, self.wanted, self.codec = info, wanted, codec
         self.state, self.message, self.output = "running", "", None
         self.done_frames, self.started = 0, None
+        self.generated, self.held, self.flashes, self.log, self.part = 0, 0, [], [], None
         self.rate = target_rate(info["fps"], wanted)
         self.total = max(1, math.ceil(info["duration"] * self.rate))
         self._stop = threading.Event()
@@ -174,27 +285,45 @@ class Job:
     def cancel(self):
         self._stop.set()
 
-    def status(self):
+    def note(self, text):
+        text = text.replace(str(Path.home()), "%USERPROFILE%")  # logs get pasted into public bug reports
+        self.log.append(f"{time.strftime('%H:%M:%S')}  {text}")
+
+    def status(self, seen=0):
+        """`seen` is how many log lines the caller already has."""
         progress = min(1, self.done_frames / self.total)
-        eta = None
+        eta = speed = None
         if self.started and self.done_frames > 30:
-            eta = (time.monotonic() - self.started) * (1 - progress) / max(progress, 1e-6)
-        return {"state": self.state, "progress": 1 if self.state == "done" else progress, "eta": eta,
-                "message": self.message, "output": str(self.output) if self.output else None}
+            took = time.monotonic() - self.started
+            eta, speed = took * (1 - progress) / max(progress, 1e-6), self.done_frames / took
+        try:
+            size = os.path.getsize(self.output or self.part)
+        except (OSError, TypeError):
+            size = 0
+        return {"state": self.state, "progress": 1 if self.state == "done" else progress, "eta": eta, "speed": speed,
+                "message": self.message, "output": str(self.output) if self.output else None, "size": size,
+                "frames": self.done_frames, "total": self.total, "generated": self.generated, "held": self.held,
+                "flashes": [t / self.info["duration"] for t in self.flashes], "log": self.log[seen:]}
 
     def _guarded(self):
         out = output_path(self.info["path"], self.wanted)
-        part = out.with_name(out.stem + ".part")
+        part = self.part = out.with_name(out.stem + ".part")
         try:
             self._convert(part)
             os.replace(part, out)
+            took = time.monotonic() - self.started
+            self.note(f"done in {took:.1f} s, {self.done_frames / took:.1f} fps, "
+                      f"{self.generated} generated, {self.held} held, {os.path.getsize(out) / 1e6:.1f} MB")
             self.output, self.state = out, "done"
         except Cancelled:
+            self.note("cancelled")
             self.state = "cancelled"
         except Failed as e:
+            self.note(f"error: {e}")
             self.state, self.message = "error", str(e)
         except Exception as e:  # anything unexpected still has to reach the window
-            self.state, self.message = "error", f"Převod selhal: {e}"
+            self.note(f"error: {e!r}")
+            self.state, self.message = "error", f"Conversion failed: {e}"
         finally:
             if self.state != "done":
                 part.unlink(missing_ok=True)
@@ -210,14 +339,17 @@ class Job:
             fx.automatic_shot_change_detection_enabled = True
             fx.load()
         except Exception as e:
-            raise Failed(f"Grafika tohle video nezvládla připravit. Je potřeba GeForce RTX 40 nebo 50. ({e})") from e
+            raise Failed(f"The graphics card could not start the model. It needs a GeForce RTX 40 or 50. ({e})") from e
 
         LOG.parent.mkdir(exist_ok=True)
-        colors, step, k, prev, n = Colors(self.info), src / self.rate, 0, None, 0
+        colors, step, k, n = Colors(self.info), src / self.rate, 0, 0
+        decode, encode = decode_command(self.info), encode_command(self.info, self.rate, part, self.codec)
+        self.note(f"model ready, {w}x{h}, {float(src):.3f} -> {float(self.rate):.3f} fps, {self.total} frames")
+        for name, command in (("decode", decode), ("encode", encode)):
+            self.note(f"{name}: {subprocess.list2cmdline(['ffmpeg', *command[1:]])}")
         with open(LOG, "wb") as log:
-            dec = subprocess.Popen(decode_command(self.info), stdout=subprocess.PIPE, stderr=log, creationflags=NO_WINDOW)
-            enc = subprocess.Popen(encode_command(self.info, self.rate, part), stdin=subprocess.PIPE, stderr=log,
-                                   creationflags=NO_WINDOW)
+            dec = subprocess.Popen(decode, stdout=subprocess.PIPE, stderr=log, creationflags=NO_WINDOW)
+            enc = subprocess.Popen(encode, stdin=subprocess.PIPE, stderr=log, creationflags=NO_WINDOW)
 
             def write(frame):
                 nonlocal k
@@ -227,21 +359,49 @@ class Job:
                 k += 1
                 self.done_frames = k
 
+            def generate(a, b, t):
+                self.generated += 1
+                return colors.to_yuv(torch.from_dlpack(fx.run_at_timestep(a.rgb, b.rgb, t).image))
+
+            def fill(before, a, b, after):
+                """Write everything from frame a up to frame b, the newest pair but one."""
+                flash, sources = is_flash(a.thumb, b.thumb), None
+                if flash:
+                    sources = flash_source(a, after, b), flash_source(b, before, a)
+                    at = float((n - 1) / src)
+                    self.flashes.append(at)
+                    self.note(f"flash at {int(at // 60)}:{at % 60:06.3f}, "
+                              + ("holding original frames" if sources == (None, None) else "keeping the motion"))
+                while (t := float(k * step - (n - 1))) < 1 - SNAP:
+                    if t < SNAP:
+                        write(a.raw)
+                    elif not flash:
+                        write(generate(a, b, t))
+                    else:
+                        near, source = (a, sources[0]) if t < 0.5 else (b, sources[1])
+                        if not source:
+                            self.held += 1
+                            write(near.raw)
+                        elif near is a:
+                            write(colors.keep(a.raw, generate(a, source[0], t if source[0] is b else t / 2), source[1]))
+                        else:
+                            write(colors.keep(b.raw, generate(source[0], b, t if source[0] is a else (1 + t) / 2), source[1]))
+
             try:
                 self.started = time.monotonic()
-                while len(raw := dec.stdout.read(colors.size)) == colors.size:
-                    cur = colors.to_rgb(raw)
-                    if prev is not None:
-                        while (t := float(k * step - (n - 1))) < 1 - SNAP:
-                            if t < SNAP:
-                                write(prev_raw)
-                            else:
-                                write(colors.to_yuv(torch.from_dlpack(fx.run_at_timestep(prev, cur, t).image)))
-                    prev, prev_raw, n = cur, raw, n + 1
-                if not n:
-                    raise Failed("Z videa se nepodařilo načíst žádný snímek.")
-                while k * step < n:
-                    write(prev_raw)
+                before = a = b = None  # the newest frame waits one round, so that a flash can look past itself
+                while True:
+                    raw = dec.stdout.read(colors.size)
+                    new = Frame(raw, colors.to_rgb(raw), colors.thumb(raw)) if len(raw) == colors.size else None
+                    if a:
+                        fill(before, a, b, new)
+                    if not new:
+                        break
+                    before, a, b, n = a, b, new, n + 1 if b else 0
+                if not b:
+                    raise Failed("No frames could be read from this video.")
+                while k * step < n + 1:
+                    write(b.raw)
                 enc.stdin.close()
                 if dec.wait() or enc.wait():
                     raise OSError
@@ -249,12 +409,12 @@ class Job:
                 enc.wait(10)
                 log.flush()
                 lines = LOG.read_text("utf-8", "replace").strip().splitlines()
-                raise Failed("Video se nepodařilo zapsat: " + (lines[0] if lines else "neznámá chyba ffmpeg")) from e
+                raise Failed("The video could not be written: " + (lines[0] if lines else "unknown ffmpeg error")) from e
             finally:
                 for p in (dec, enc):
                     if p.poll() is None:
                         p.kill()
                     p.wait()
                 fx.close()
-                prev = cur = None
+                before = a = b = new = None
                 torch.cuda.empty_cache()
