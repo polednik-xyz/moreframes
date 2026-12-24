@@ -33,7 +33,7 @@ Windows may warn about an unknown publisher, because the app is not signed. The 
 - Writes AV1 by default, for a small file. Pick H.264 if an older phone, TV or video editor has to open it; the file is then about 2 to 2.5 times larger.
 - Saves the result next to the original as `name - 60fps.mp4`. The original file is never changed.
 - Passes original frames to the encoder unchanged and generates only the new ones.
-- Detects cuts, flashes and blinking titles, and shows an original frame there instead of a smeared one.
+- Separates flashes and blinking titles from the picture: the flash stays sharp while the motion under it continues. At cuts it shows an original frame, so two shots do not melt together.
 - Shows speed, estimated file size, every detected flash, the exact ffmpeg commands and live GPU load, VRAM, temperature and power.
 - Keeps the sound, HDR and phone-clip rotation.
 

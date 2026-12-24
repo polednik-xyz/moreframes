@@ -276,7 +276,7 @@ function draw(s) {
     ["Speed", s.speed ? num(s.speed, 1) : "–", s.speed ? `fps, ${num(s.speed / s.rate, 2)}×` : ""],
     end ? ["Codec", LOSSY[s.codec], ""] : ["Time left", s.eta === null ? "–" : clock(Math.ceil(s.eta)), ""],
     ["Generated", num(s.generated), "frames"],
-    ["Held", num(s.held), `at ${num(s.flashes.length)} flashes`],
+    ["Held", num(s.held), `frames, ${num(s.flashes.length)} flashes`],
     ["Size", bytes(s.size), ""],
     end ? ["Bitrate", num(s.size * 8 / clip.duration / 1e6, 1), "Mb/s"]
       : ["Estimated size", s.progress > .03 ? `~${bytes(s.size / s.progress)}` : "–", ""],

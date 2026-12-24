@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import namedtuple
 from fractions import Fraction
 from pathlib import Path
 
@@ -23,6 +24,7 @@ MATRICES = {"bt709": HD, "smpte170m": SD, "bt470bg": SD, "bt2020nc": UHD}
 MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac"}
 SNAP = 0.02  # closer than this to a real frame: use the real frame
 CODECS = ("av1", "h264")
+Frame = namedtuple("Frame", "raw rgb thumb")  # bytes from ffmpeg, the model's input, a small brightness picture
 
 
 class Failed(Exception):
@@ -173,6 +175,16 @@ class Colors:
         flat = torch.cat(((y * 219 + 16).flatten(), (c * 224 + 128).flatten()))
         return (flat * self.unit).round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
 
+    def keep(self, original, generated, mask):
+        """The generated frame with the original pixels where `mask` is 1."""
+        import numpy as np
+        import torch
+        import torch.nn.functional as F
+        a, b = (torch.from_numpy(np.frombuffer(x, self.dtype).astype(self.dtype)).cuda().float() for x in (original, generated))
+        y, c = (F.interpolate(mask, size, mode="bilinear").flatten() for size in ((self.h, self.w), (self.h // 2, self.w // 2)))
+        m = torch.cat((y, c, c))
+        return (a * m + b * (1 - m)).round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
+
 
 def camera_shift(a, b):
     """How far the whole picture moved between two thumbs, in pixels (down, right)."""
@@ -202,7 +214,8 @@ def is_flash(a, b):
                  b[..., max(0, dy):h - max(0, -dy), max(0, dx):w - max(0, -dx)])
 
 
-def jumps(a, b):
+def jump_maps(a, b):
+    """How much brighter or darker each pixel is than everything near it in the other thumb, both ways."""
     import torch
     import torch.nn.functional as F
     near = {"kernel_size": 11, "stride": 1, "padding": 5}
@@ -210,11 +223,46 @@ def jumps(a, b):
     def jump(x, y):
         return torch.maximum(y - F.max_pool2d(x, **near), -F.max_pool2d(-x, **near) - y)
 
-    both = jump(a, b), jump(b, a)
+    return jump(a, b), jump(b, a)
+
+
+def jumps(a, b):
+    both = jump_maps(a, b)
     hard = max((j > 90).float().mean().item() for j in both)  # a small area, strongly: a title
     soft = max((j > 30).float().mean().item() for j in both)  # a large area, less strongly: a strobe
     blank = min((x.max() - x.min()).item() for x in (a, b)) < 12  # something appears from an empty frame
     return hard > 0.008 or soft > (0.01 if blank else 0.1)
+
+
+def flash_mask(a, b):
+    """The area that jumps between two thumbs, grown so that whole words are inside, and how much the rest differs."""
+    import torch
+    import torch.nn.functional as F
+    close = {"kernel_size": (9, 31), "stride": 1}
+    # One word replacing another puts white letters next to white letters, which does not count as a jump.
+    swap = ((a - b).abs() > 90) & (torch.maximum(a, b) > 220)
+    m = F.max_pool2d(((torch.maximum(*jump_maps(a, b)) > 20) | swap).float(), padding=(4, 15), **close)
+    m = -F.max_pool2d(-F.pad(m, (15, 15, 4, 4), value=1.0), **close)
+    m = F.max_pool2d(m, 7, 1, 3)
+    rest = ((a - b).abs() * (1 - m)).sum() / (1 - m).sum().clamp(min=1)
+    return F.avg_pool2d(m, 5, 1, 2), rest.item()
+
+
+def flash_source(near, partner, across):
+    """What to generate from next to a flash, so that the picture keeps moving and only the flash switches.
+
+    `near` is the closest original frame, `partner` the frame beyond the flash and `across` the frame on the
+    other side of it. Returns the frame to pair with `near` and the area where `near` has to stay, or None
+    when nothing fits, as at a cut.
+    """
+    if (near.thumb.max() - near.thumb.min()).item() < 12:  # an empty picture has no motion
+        return None
+    if partner and not is_flash(near.thumb, partner.thumb):
+        mask, _ = flash_mask(near.thumb, partner.thumb)
+        if mask.mean().item() < 0.35:
+            return partner, mask
+    mask, rest = flash_mask(near.thumb, across.thumb)
+    return (across, mask) if mask.mean().item() < 0.35 and rest < 3 else None
 
 
 class Job:
@@ -294,7 +342,7 @@ class Job:
             raise Failed(f"The graphics card could not start the model. It needs a GeForce RTX 40 or 50. ({e})") from e
 
         LOG.parent.mkdir(exist_ok=True)
-        colors, step, k, prev, n = Colors(self.info), src / self.rate, 0, None, 0
+        colors, step, k, n = Colors(self.info), src / self.rate, 0, 0
         decode, encode = decode_command(self.info), encode_command(self.info, self.rate, part, self.codec)
         self.note(f"model ready, {w}x{h}, {float(src):.3f} -> {float(self.rate):.3f} fps, {self.total} frames")
         for name, command in (("decode", decode), ("encode", encode)):
@@ -311,30 +359,49 @@ class Job:
                 k += 1
                 self.done_frames = k
 
+            def generate(a, b, t):
+                self.generated += 1
+                return colors.to_yuv(torch.from_dlpack(fx.run_at_timestep(a.rgb, b.rgb, t).image))
+
+            def fill(before, a, b, after):
+                """Write everything from frame a up to frame b, the newest pair but one."""
+                flash, sources = is_flash(a.thumb, b.thumb), None
+                if flash:
+                    sources = flash_source(a, after, b), flash_source(b, before, a)
+                    at = float((n - 1) / src)
+                    self.flashes.append(at)
+                    self.note(f"flash at {int(at // 60)}:{at % 60:06.3f}, "
+                              + ("holding original frames" if sources == (None, None) else "keeping the motion"))
+                while (t := float(k * step - (n - 1))) < 1 - SNAP:
+                    if t < SNAP:
+                        write(a.raw)
+                    elif not flash:
+                        write(generate(a, b, t))
+                    else:
+                        near, source = (a, sources[0]) if t < 0.5 else (b, sources[1])
+                        if not source:
+                            self.held += 1
+                            write(near.raw)
+                        elif near is a:
+                            write(colors.keep(a.raw, generate(a, source[0], t if source[0] is b else t / 2), source[1]))
+                        else:
+                            write(colors.keep(b.raw, generate(source[0], b, t if source[0] is a else (1 + t) / 2), source[1]))
+
             try:
                 self.started = time.monotonic()
-                while len(raw := dec.stdout.read(colors.size)) == colors.size:
-                    cur, thumb = colors.to_rgb(raw), colors.thumb(raw)
-                    if prev is not None:
-                        flash = is_flash(prev_thumb, thumb)
-                        if flash:
-                            at = float((n - 1) / src)
-                            self.flashes.append(at)
-                            self.note(f"flash at {int(at // 60)}:{at % 60:06.3f}, holding original frames")
-                        while (t := float(k * step - (n - 1))) < 1 - SNAP:
-                            if t < SNAP:
-                                write(prev_raw)
-                            elif flash:
-                                self.held += 1
-                                write(prev_raw if t < 0.5 else raw)
-                            else:
-                                self.generated += 1
-                                write(colors.to_yuv(torch.from_dlpack(fx.run_at_timestep(prev, cur, t).image)))
-                    prev, prev_raw, prev_thumb, n = cur, raw, thumb, n + 1
-                if not n:
+                before = a = b = None  # the newest frame waits one round, so that a flash can look past itself
+                while True:
+                    raw = dec.stdout.read(colors.size)
+                    new = Frame(raw, colors.to_rgb(raw), colors.thumb(raw)) if len(raw) == colors.size else None
+                    if a:
+                        fill(before, a, b, new)
+                    if not new:
+                        break
+                    before, a, b, n = a, b, new, n + 1 if b else 0
+                if not b:
                     raise Failed("No frames could be read from this video.")
-                while k * step < n:
-                    write(prev_raw)
+                while k * step < n + 1:
+                    write(b.raw)
                 enc.stdin.close()
                 if dec.wait() or enc.wait():
                     raise OSError
@@ -349,5 +416,5 @@ class Job:
                         p.kill()
                     p.wait()
                 fx.close()
-                prev = cur = None
+                before = a = b = new = None
                 torch.cuda.empty_cache()
