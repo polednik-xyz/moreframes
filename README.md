@@ -16,7 +16,7 @@ Drop in a video, pick the frame rate, press Convert. MoreFrames generates the mi
 
 ## Flashes stay sharp
 
-Blinking titles and flashes usually confuse frame generation: it fades them in and leaves half-visible letters. MoreFrames separates the flash from the picture, so the title stays sharp while the scene behind it keeps moving.
+Blinking titles and flashes usually confuse frame generation: it fades them in and leaves half-visible letters. MoreFrames separates the flash from the picture, so the title stays sharp while the scene behind it keeps moving. The same goes for text that types itself out letter by letter.
 
 ![The same generated frame twice: a half-visible title from the model on its own, and a sharp title from MoreFrames](docs/flash.png)
 
@@ -89,7 +89,7 @@ This is one clip, and the differences are small: MoreFrames was closer than RIFE
 ## Limits
 
 - It does not remove noise or compression that is already in the source video.
-- Text that types itself out letter by letter can show a half-formed letter for one frame.
+- A letter that appears right after a cut can be smeared for one or two frames.
 - Very fast motion can still smear, as with every frame generation method.
 
 The reasons behind the technical choices are in [docs/decisions.md](docs/decisions.md).

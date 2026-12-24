@@ -24,7 +24,8 @@ MATRICES = {"bt709": HD, "smpte170m": SD, "bt470bg": SD, "bt2020nc": UHD}
 MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac"}
 SNAP = 0.02  # closer than this to a real frame: use the real frame
 CODECS = ("av1", "h264")
-Frame = namedtuple("Frame", "raw rgb thumb")  # bytes from ffmpeg, the model's input, a small brightness picture
+# bytes from ffmpeg, the model's input, and its brightness at a short side of 90 and 720 pixels
+Frame = namedtuple("Frame", "raw rgb thumb detail")
 
 
 class Failed(Exception):
@@ -141,15 +142,21 @@ class Colors:
         self.dtype, self.unit = ("uint16", 4) if info["ten_bit"] else ("uint8", 1)
         self.size = self.w * self.h * 3 // 2 * (2 if info["ten_bit"] else 1)
 
-    def thumb(self, raw):
-        """Brightness of the frame in 0-255, shrunk so that the short side is 90 pixels."""
+    def frame(self, raw):
+        return Frame(raw, self.to_rgb(raw), *self.brightness(raw))
+
+    def brightness(self, raw):
+        """The frame's brightness (16-235), shrunk to a short side of 90 and of at most 720 pixels.
+
+        Levels outside 16-235 look the same as the limit, so an empty frame has to come out as one flat level.
+        """
         import numpy as np
         import torch
         import torch.nn.functional as F
         y = torch.from_numpy(np.frombuffer(raw, self.dtype, self.w * self.h).astype(self.dtype)).cuda().float()
-        scale = 90 / min(self.w, self.h)
-        size = max(1, round(self.h * scale)), max(1, round(self.w * scale))
-        return F.interpolate(y.view(1, 1, self.h, self.w) / self.unit, size, mode="area")
+        y = (y.view(1, 1, self.h, self.w) / self.unit).clamp(16, 235)
+        scales = (side / min(self.w, self.h) for side in (90, min(720, self.w, self.h)))
+        return [F.interpolate(y, (max(1, round(self.h * s)), max(1, round(self.w * s))), mode="area") for s in scales]
 
     def to_rgb(self, raw):
         import numpy as np
@@ -175,15 +182,21 @@ class Colors:
         flat = torch.cat(((y * 219 + 16).flatten(), (c * 224 + 128).flatten()))
         return (flat * self.unit).round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
 
-    def keep(self, original, generated, mask):
-        """The generated frame with the original pixels where `mask` is 1."""
+    def keep(self, original, generated, *masks):
+        """The generated frame with the original pixels where any of the masks is 1."""
         import numpy as np
         import torch
         import torch.nn.functional as F
         a, b = (torch.from_numpy(np.frombuffer(x, self.dtype).astype(self.dtype)).cuda().float() for x in (original, generated))
-        y, c = (F.interpolate(mask, size, mode="bilinear").flatten() for size in ((self.h, self.w), (self.h // 2, self.w // 2)))
+        y, c = (torch.stack([F.interpolate(m, size, mode="bilinear").flatten() for m in masks]).amax(0)
+                for size in ((self.h, self.w), (self.h // 2, self.w // 2)))
         m = torch.cat((y, c, c))
         return (a * m + b * (1 - m)).round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
+
+
+def is_empty(thumb):
+    """True for a frame of one flat level, such as black. There is no motion to generate from it."""
+    return (thumb.max() - thumb.min()).item() < 12
 
 
 def camera_shift(a, b):
@@ -202,7 +215,7 @@ def is_flash(a, b):
     The model turns a blinking title or a strobe into a half-visible smear, and its own cut detection
     misses many of them. A pixel counts as jumping when it is brighter or darker than everything near
     the same place in the other frame. A fast pan would look the same, so a hit is checked once more
-    with the frames lined up. Takes two `Colors.thumb` results.
+    with the frames lined up. Takes two `Frame.thumb` pictures.
     """
     if not jumps(a, b):
         return False
@@ -228,10 +241,11 @@ def jump_maps(a, b):
 
 def jumps(a, b):
     both = jump_maps(a, b)
+    if is_empty(a) or is_empty(b):  # any title stands out against nothing, even a dark one
+        return max((j > 12).float().mean().item() for j in both) > 0.01
     hard = max((j > 90).float().mean().item() for j in both)  # a small area, strongly: a title
     soft = max((j > 30).float().mean().item() for j in both)  # a large area, less strongly: a strobe
-    blank = min((x.max() - x.min()).item() for x in (a, b)) < 12  # something appears from an empty frame
-    return hard > 0.008 or soft > (0.01 if blank else 0.1)
+    return hard > 0.008 or soft > 0.1
 
 
 def flash_mask(a, b):
@@ -248,6 +262,39 @@ def flash_mask(a, b):
     return F.avg_pool2d(m, 5, 1, 2), rest.item()
 
 
+def switch_mask(before, a, b, after):
+    """The area that switches between a and b instead of moving, or None: a typed letter, a word replaced by another.
+
+    These are too small for `is_flash` or sit next to letters that are just as bright. What gives them away is
+    that the same spot stands still on both sides of the change, or blinks back. Something that moves keeps
+    changing. Takes four `Frame.detail` pictures.
+    """
+    import torch
+    import torch.nn.functional as F
+    bright = (((a - b).abs() > 77) & (torch.maximum(a, b) > 188)).float()
+    if not bright.any():
+        return None
+
+    def differ(x, y):
+        """In windows of 16 pixels, 4 apart."""
+        return F.avg_pool2d((x - y) ** 2, 16, 4, 8).sqrt()
+
+    change = differ(a, b)
+    still = torch.minimum(torch.maximum(differ(before, a), differ(b, after)),
+                          torch.maximum(differ(before, b), differ(a, after)))
+    hit = (change > 25) & (still < 9) & (still < change / 4) & (F.avg_pool2d(bright, 16, 4, 8) > 0.15)
+    if not hit.any():
+        return None
+    # Everything those windows cover, in cells of 4 pixels.
+    mask = F.max_pool2d(F.pad(hit.float(), (1, 2, 1, 2)), 4, 1)[..., :-1, :-1]
+    mask = F.interpolate(mask, a.shape[-2:])
+    # A window that also holds the letter typed just before does not stand still, so add what is left of this one,
+    # and whatever stays the same around it, because the model smears that too.
+    stays = (a - b).abs() < 10
+    nearby = F.max_pool2d(mask, (9, 41), 1, (4, 20))
+    return torch.maximum(mask, F.max_pool2d((bright + stays) * nearby, 9, 1, 4))
+
+
 def flash_source(near, partner, across):
     """What to generate from next to a flash, so that the picture keeps moving and only the flash switches.
 
@@ -255,12 +302,14 @@ def flash_source(near, partner, across):
     other side of it. Returns the frame to pair with `near` and the area where `near` has to stay, or None
     when nothing fits, as at a cut.
     """
-    if (near.thumb.max() - near.thumb.min()).item() < 12:  # an empty picture has no motion
+    if is_empty(near.thumb):
         return None
     if partner and not is_flash(near.thumb, partner.thumb):
         mask, _ = flash_mask(near.thumb, partner.thumb)
         if mask.mean().item() < 0.35:
             return partner, mask
+    if is_empty(across.thumb):
+        return None
     mask, rest = flash_mask(near.thumb, across.thumb)
     return (across, mask) if mask.mean().item() < 0.35 and rest < 3 else None
 
@@ -366,6 +415,7 @@ class Job:
             def fill(before, a, b, after):
                 """Write everything from frame a up to frame b, the newest pair but one."""
                 flash, sources = is_flash(a.thumb, b.thumb), None
+                switch = switch_mask(before.detail, a.detail, b.detail, after.detail) if before and after else None
                 if flash:
                     sources = flash_source(a, after, b), flash_source(b, before, a)
                     at = float((n - 1) / src)
@@ -375,24 +425,28 @@ class Job:
                 while (t := float(k * step - (n - 1))) < 1 - SNAP:
                     if t < SNAP:
                         write(a.raw)
-                    elif not flash:
-                        write(generate(a, b, t))
+                        continue
+                    near, source = (a, (b, None)) if t < 0.5 else (b, (a, None))
+                    if flash:
+                        source = sources[0] if near is a else sources[1]
+                    if not source:
+                        self.held += 1
+                        write(near.raw)
+                        continue
+                    other, *masks = source
+                    if near is a:
+                        frame = generate(a, other, t if other is b else t / 2)
                     else:
-                        near, source = (a, sources[0]) if t < 0.5 else (b, sources[1])
-                        if not source:
-                            self.held += 1
-                            write(near.raw)
-                        elif near is a:
-                            write(colors.keep(a.raw, generate(a, source[0], t if source[0] is b else t / 2), source[1]))
-                        else:
-                            write(colors.keep(b.raw, generate(source[0], b, t if source[0] is a else (1 + t) / 2), source[1]))
+                        frame = generate(other, b, t if other is a else (1 + t) / 2)
+                    masks = [m for m in (*masks, switch) if m is not None]
+                    write(colors.keep(near.raw, frame, *masks) if masks else frame)
 
             try:
                 self.started = time.monotonic()
                 before = a = b = None  # the newest frame waits one round, so that a flash can look past itself
                 while True:
                     raw = dec.stdout.read(colors.size)
-                    new = Frame(raw, colors.to_rgb(raw), colors.thumb(raw)) if len(raw) == colors.size else None
+                    new = colors.frame(raw) if len(raw) == colors.size else None
                     if a:
                         fill(before, a, b, new)
                     if not new:
