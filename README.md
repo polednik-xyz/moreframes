@@ -1,10 +1,10 @@
-# Plynule
+# MoreFrames
 
 Makes any video smoother by adding new frames between the original ones. Drop in a clip, pick the fps, done.
 
-It runs on your own PC and uses NVIDIA Video Frame Generation, an AI model from NVIDIA's Video Effects SDK that works on ordinary video files such as MP4, MOV, MKV and WebM. The interface is in Czech for now.
+It runs on your own PC and uses NVIDIA Video Frame Generation, an AI model from NVIDIA's Video Effects SDK that works on ordinary video files such as MP4, MOV, MKV and WebM.
 
-![Plynule with a clip loaded, set to 60 fps](docs/screenshot.png)
+![MoreFrames with a clip loaded, set to 60 fps](docs/screenshot.png)
 
 ## Download and run
 
@@ -20,19 +20,21 @@ You need Windows 10 or 11, a **GeForce RTX 40 or 50** and a current [NVIDIA driv
    winget install Gyan.FFmpeg
    ```
 
-2. Download `Plynule.zip` from [Releases](https://github.com/polednik-xyz/plynule/releases/latest) and unzip it.
-3. Run `Plynule.bat`. You can also drag a video onto it.
+2. Download `MoreFrames.zip` from [Releases](https://github.com/polednik-xyz/moreframes/releases/latest) and unzip it.
+3. Run `MoreFrames.bat`. You can also drag a video onto it.
 
-The first launch downloads about 3 GB of libraries into `%USERPROFILE%\.plynule`. NVIDIA's package comes straight from NVIDIA (`pypi.nvidia.com`), PyTorch from `download.pytorch.org` and the rest from PyPI. After that the app opens right away.
+The first launch downloads about 3 GB of libraries into `%USERPROFILE%\.moreframes`. NVIDIA's package comes straight from NVIDIA (`pypi.nvidia.com`), PyTorch from `download.pytorch.org` and the rest from PyPI. After that the app opens right away.
 
 Windows may warn about an unknown publisher, because the app is not signed. The whole source is in this repository.
 
 ## What it does
 
 - Targets 48, 60, 90, 120, 144, 240 fps or any number from 25 to 240.
+- Writes AV1 by default, for a small file. Pick H.264 if an older phone, TV or video editor has to open it; the file is then about 2 to 2.5 times larger.
 - Saves the result next to the original as `name - 60fps.mp4`. The original file is never changed.
 - Passes original frames to the encoder unchanged and generates only the new ones.
-- Detects cuts, so two shots do not melt together.
+- Detects cuts, flashes and blinking titles, and shows an original frame there instead of a smeared one.
+- Shows speed, estimated file size, every detected flash, the exact ffmpeg commands and live GPU load, VRAM, temperature and power.
 - Keeps the sound, HDR and phone-clip rotation.
 
 It does not remove noise or compression that is already in the source video.
@@ -53,7 +55,7 @@ I hid every second frame of a dark 1080p music video, let each method recreate t
 
 | Method | Match with the real frames (PSNR, higher is better) |
 |---|---|
-| **Plynule** (NVIDIA Video Frame Generation, High) | **25.80 dB** |
+| **MoreFrames** (NVIDIA Video Frame Generation, High) | **25.80 dB** |
 | RIFE 4.26 | 25.33 dB |
 | RIFE 3.1 (Flowframes) | 24.88 dB |
 | Simple blend of the two neighbouring frames | 24.40 dB |
@@ -63,12 +65,12 @@ Dark scenes also stay cleaner. This is the noise added to original frames in fla
 | Video | Noise |
 |---|---|
 | Source | 0.006 |
-| **Plynule** | **0.006** |
+| **MoreFrames** | **0.006** |
 | Flowframes export, RIFE 3.1 | 0.059 |
 
-Plynule passes original frames to the encoder unchanged, so it adds almost nothing. The Flowframes number also depends on its export settings.
+MoreFrames passes original frames to the encoder unchanged, so it adds almost nothing. The Flowframes number also depends on its export settings.
 
-This is one clip, and the differences are small: Plynule was closer than RIFE 3.1 on 65 % of the frames, not on all of them. Other footage can turn out differently.
+This is one clip, and the differences are small: MoreFrames was closer than RIFE 3.1 on 65 % of the frames, not on all of them. Other footage can turn out differently.
 
 ## Why these choices
 
