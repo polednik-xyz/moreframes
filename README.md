@@ -37,6 +37,39 @@ Windows may warn about an unknown publisher, because the app is not signed. The 
 
 It does not remove noise or compression that is already in the source video.
 
+## How long it takes
+
+Measured on a GeForce RTX 5060 Ti in a PC that was also running other programs.
+
+| Clip | Result | Time |
+|---|---|---|
+| 1920 × 1080, 23.976 fps, 0:51 | 60 fps | 1 min 45 s |
+| 1920 × 1080, 23.976 fps, 0:51 | 120 fps | 3 min 1 s |
+| 2842 × 2160, 23.976 fps, 3:43 (WebM) | 60 fps | 10 min 57 s |
+
+## Compared with Flowframes and RIFE
+
+I hid every second frame of a dark 1080p music video, let each method recreate the 608 missing frames, and compared them with the real ones.
+
+| Method | Match with the real frames (PSNR, higher is better) |
+|---|---|
+| **Plynule** (NVIDIA Video Frame Generation, High) | **25.80 dB** |
+| RIFE 4.26 | 25.33 dB |
+| RIFE 3.1 (Flowframes) | 24.88 dB |
+| Simple blend of the two neighbouring frames | 24.40 dB |
+
+Dark scenes also stay cleaner. This is the noise added to original frames in flat dark areas, in brightness levels from 0 to 255:
+
+| Video | Noise |
+|---|---|
+| Source | 0.006 |
+| **Plynule** | **0.006** |
+| Flowframes export, RIFE 3.1 | 0.059 |
+
+Plynule passes original frames to the encoder unchanged, so it adds almost nothing. The Flowframes number also depends on its export settings.
+
+This is one clip, and the differences are small: Plynule was closer than RIFE 3.1 on 65 % of the frames, not on all of them. Other footage can turn out differently.
+
 ## Why these choices
 
 See [docs/decisions.md](docs/decisions.md).
