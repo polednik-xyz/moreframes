@@ -43,11 +43,13 @@ It does not remove noise or compression that is already in the source video.
 
 Measured on a GeForce RTX 5060 Ti in a PC that was also running other programs.
 
-| Clip | Result | Time |
-|---|---|---|
-| 1920 × 1080, 23.976 fps, 0:51 | 60 fps | 1 min 45 s |
-| 1920 × 1080, 23.976 fps, 0:51 | 120 fps | 3 min 1 s |
-| 2842 × 2160, 23.976 fps, 3:43 (WebM) | 60 fps | 10 min 57 s |
+| Clip | Result | Time | File size (AV1) |
+|---|---|---|---|
+| 1920 × 1080, 23.976 fps, 0:51 | 60 fps | 56 s | 34 MB |
+| 1920 × 1080, 23.976 fps, 0:51 | 120 fps | 1 min 50 s | 50 MB |
+| 2842 × 2160, 23.976 fps, 3:43 (WebM) | 60 fps | 7 min 18 s | 371 MB |
+
+Both are music videos with many flashes. Held frames take less time than generated ones (26 % of the new frames in the first clip, 10 % in the second), so calmer footage takes longer.
 
 ## Compared with Flowframes and RIFE
 
@@ -65,10 +67,10 @@ Dark scenes also stay cleaner. This is the noise added to original frames in fla
 | Video | Noise |
 |---|---|
 | Source | 0.006 |
-| **MoreFrames** | **0.006** |
+| **MoreFrames**, AV1 | **0.017** |
 | Flowframes export, RIFE 3.1 | 0.059 |
 
-MoreFrames passes original frames to the encoder unchanged, so it adds almost nothing. The Flowframes number also depends on its export settings.
+MoreFrames passes original frames to the encoder unchanged, so only the compression adds a little. The Flowframes number also depends on its export settings.
 
 This is one clip, and the differences are small: MoreFrames was closer than RIFE 3.1 on 65 % of the frames, not on all of them. Other footage can turn out differently.
 
