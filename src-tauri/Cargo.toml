@@ -1,6 +1,6 @@
 [package]
 name = "moreframes"
-version = "2.0.0"
+version = "2.0.1"
 description = "Smoother, cleaner and larger video on your own graphics card"
 license = "MIT"
 edition = "2021"
