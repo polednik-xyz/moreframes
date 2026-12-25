@@ -8,7 +8,7 @@
 
 [Download](https://github.com/polednik-xyz/moreframes/releases/latest) · [How it works](#how-it-works) · [Install](#install) · [Limits](#limits)
 
-<img src="docs/screenshot.png" width="760" alt="MoreFrames converting a clip to 60 fps, with progress, detected flashes, a log and live GPU load">
+<img src="docs/screenshot.png" width="860" alt="MoreFrames with three videos in a queue: a before and after preview, and settings for frame rate, clean-up, size and format">
 
 </div>
 
@@ -57,7 +57,7 @@ Frames are cleaned and enlarged first and the new ones are drawn after that, so 
 
 You need Windows 10 or 11, a **GeForce RTX 40 or 50** and a current [NVIDIA driver](https://www.nvidia.com/drivers).
 
-1. Download `MoreFrames_setup.exe` from [Releases](https://github.com/polednik-xyz/moreframes/releases/latest) and run it. It is not signed, so Windows may warn you. Choose "More info", then "Run anyway".
+1. Download the file ending in `setup.exe` from [Releases](https://github.com/polednik-xyz/moreframes/releases/latest) and run it. It is not signed, so Windows may warn you. Choose "More info", then "Run anyway".
 2. On first start, press **Download and install**. MoreFrames fetches everything it needs, about 3.4 GB, and shows each part and where it comes from: NVIDIA's models from `pypi.nvidia.com`, PyTorch from `download.pytorch.org`, FFmpeg and Python from GitHub, and small libraries from PyPI. Every file has to match a checksum that is part of the app.
 
 Everything goes into `%USERPROFILE%\.moreframes`, about 5 GB. To remove it as well when you uninstall, tick "Delete the application data".

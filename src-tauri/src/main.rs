@@ -20,7 +20,7 @@ fn hello() -> Value {
     json!({
         "glass": has_glass(), "ready": setup::ready(), "parts": setup::rows(),
         "home": setup::home().display().to_string(), "version": env!("CARGO_PKG_VERSION"),
-        "files": std::env::args().skip(1).filter(|a| is_video(Path::new(a))).collect::<Vec<_>>(),
+        "files": std::env::args_os().skip(1).filter_map(|a| std::path::absolute(a).ok()).filter(|p| is_video(p)).collect::<Vec<_>>(),
     })
 }
 

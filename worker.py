@@ -131,6 +131,10 @@ def main():
     # Libraries print to stdout too, which would end up between the answers. They get stderr instead.
     answers = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
     os.dup2(2, 1)
+    # Some libraries (numpy's) look at stdin while they load, and Windows makes them wait until our read on it ends.
+    # Meanwhile no thread can start, so everything hangs. They get an empty stdin.
+    requests = os.fdopen(os.dup(0), "rb")
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     worker, lock = Worker(), threading.Lock()
 
     def answer(request):
@@ -150,7 +154,7 @@ def main():
     threading.Thread(target=warm_up, daemon=True).start()
     threading.Thread(target=worker._watch_gpu, daemon=True).start()
     with ThreadPoolExecutor(6) as pool:
-        for line in sys.stdin.buffer:  # ends when the app closes, even if it crashed
+        for line in requests:  # ends when the app closes, even if it crashed
             pool.submit(answer, json.loads(line))
         worker._close()
 

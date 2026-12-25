@@ -42,7 +42,7 @@ impl Engine {
             worker.input.write_all(line.as_bytes()).map_err(|e| format!("The video engine stopped: {e}"))?;
         }
         let mut reply = receive.recv().map_err(|_| {
-            format!("The video engine stopped unexpectedly. Details are in {}.", setup::home().join("worker.log").display())
+            format!("The video engine stopped unexpectedly. Details are in {}. That file can contain names of your files.", setup::home().join("worker.log").display())
         })?;
         match reply.get("error").and_then(Value::as_str) {
             Some(error) => Err(error.to_string()),
@@ -73,6 +73,7 @@ fn start(scripts: &Path) -> std::io::Result<Worker> {
     let mut child = Command::new(python)
         .arg(scripts.join("worker.py"))
         .env("PATH", format!("{};{path}", home.join("bin").display()))
+        .env("MOREFRAMES_HOME", &home)
         .env("PYTHONNOUSERSITE", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("PYTHONUTF8", "1")

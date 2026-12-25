@@ -28,3 +28,7 @@
   uv run tools/lock.py
   ```
 - **The first-run download runs only after a click**, because one part is NVIDIA's own software with its own licence, and because of its size.
+- **ffmpeg may open only mp4/mov, mkv/webm and avi** (`ONLY` in `engine.py`). It picks the format by content, so a playlist renamed to `.mp4` could make it open a file on a stranger's network share.
+- **`worker.py` reads requests from a copy of stdin and gives everyone else an empty one.** numpy looks at stdin while it loads, and Windows makes it wait for our pending read, which froze the whole engine.
+- **Release installers are built by GitHub** (`.github/workflows/build.yml`), not on a personal computer, because Rust programs contain paths of the machine that built them. Download the `installer` artifact of the tag's run and attach it to the release.
+- **The installer is not signed.** A certificate costs money every year, so Windows SmartScreen may warn. The README says so.

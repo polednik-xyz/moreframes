@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,8 +57,9 @@ fn parts() -> Vec<Part> {
 }
 
 /// A short path on purpose: PyTorch fails to load from very long Windows paths.
+/// MOREFRAMES_HOME is for development. Setup deletes folders in here, so it never uses the given folder itself.
 pub fn home() -> PathBuf {
-    std::env::var_os("MOREFRAMES_HOME").map(PathBuf::from).unwrap_or_else(|| {
+    std::env::var_os("MOREFRAMES_HOME").map(|p| PathBuf::from(p).join("MoreFrames")).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".moreframes")
     })
 }
@@ -185,7 +187,7 @@ fn download(item: &Item, folder: &Path, got: &AtomicU64, stage: &AtomicU8) -> Re
     let done = folder.join(&item.name);
     if fs::metadata(&done).is_ok_and(|m| m.len() == item.size) {
         got.fetch_add(item.size, Relaxed);
-        return Ok(()); // it got this name only after the check below
+        return Ok(()); // checked below before it got this name, and once more in `hold`
     }
     let part = folder.join(format!("{}.part", item.name));
     let mut last = String::new();
@@ -196,7 +198,11 @@ fn download(item: &Item, folder: &Path, got: &AtomicU64, stage: &AtomicU8) -> Re
         if STOP.load(Relaxed) {
             return Err("stopped".into());
         }
-        let had = fs::metadata(&part).map_or(0, |m| m.len());
+        let mut had = fs::metadata(&part).map_or(0, |m| m.len());
+        if had > item.size {
+            let _ = fs::remove_file(&part);
+            had = 0;
+        }
         let added = AtomicU64::new(0);
         let count = |n: u64| {
             added.fetch_add(n, Relaxed);
@@ -230,6 +236,7 @@ fn fetch(item: &Item, part: &Path, had: u64, count: &dyn Fn(u64)) -> Result<(), 
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
         .https_only(true)
         .build()
         .into();
@@ -273,11 +280,13 @@ fn checksum(path: &Path) -> io::Result<String> {
     }
 }
 
-/// Everything goes into a new folder that replaces the old one at the end, so a failed update leaves the app working.
+/// The new Python replaces the old one only when it is complete. If a step fails, the app offers setup again.
 fn unpack(parts: &[Part]) -> Result<(), String> {
     let (home, downloads) = (home(), home().join("downloads"));
     let (new, bin, cache) = (home.join("python-new"), home.join("bin"), home.join("cache"));
     let fail = |what: &str, e: &dyn std::fmt::Display| format!("{what} could not be installed: {e}");
+    let held = parts.iter().flat_map(|p| &p.files).map(|f| hold(f, &downloads)).collect::<Result<Vec<_>, _>>()?;
+    let _ = fs::remove_file(home.join("runtime.txt")); // from here on nothing counts as ready until the last step
     let _ = fs::remove_dir_all(&new);
     fs::create_dir_all(&bin).map_err(|e| fail("The runtime", &e))?;
 
@@ -291,7 +300,11 @@ fn unpack(parts: &[Part]) -> Result<(), String> {
     for archive in ending(".zip") {
         programs(archive, &bin).map_err(|e| fail("FFmpeg", &e))?;
     }
-    let output = Command::new(bin.join("uv.exe"))
+    let mut uv = Command::new(bin.join("uv.exe"));
+    for (name, _) in std::env::vars_os().filter(|(n, _)| n.to_string_lossy().to_uppercase().starts_with("UV_")) {
+        uv.env_remove(name); // the user's own settings for uv must not change this
+    }
+    let output = uv
         .args(["pip", "install", "--offline", "--no-index", "--no-deps", "--no-config", "--python"])
         .arg(new.join("python/python.exe"))
         .args(ending(".whl"))
@@ -302,16 +315,31 @@ fn unpack(parts: &[Part]) -> Result<(), String> {
     if !output.status.success() {
         return Err(fail("The libraries", &String::from_utf8_lossy(&output.stderr).trim()));
     }
-    let old = home.join("python");
-    if old.exists() {
-        fs::remove_dir_all(&old).map_err(|e| fail("The update", &e))?;
+    let (current, old) = (home.join("python"), home.join("python-old"));
+    let _ = fs::remove_dir_all(&old);
+    if current.exists() {
+        fs::rename(&current, &old).map_err(|e| fail("The update", &e))?; // all or nothing, unlike deleting it
     }
-    fs::rename(new.join("python"), &old).map_err(|e| fail("The runtime", &e))?;
+    fs::rename(new.join("python"), &current).map_err(|e| fail("The runtime", &e))?;
     fs::write(home.join("runtime.txt"), stamp()).map_err(|e| fail("The runtime", &e))?;
-    for folder in [new, cache, downloads] {
+    drop(held);
+    for folder in [new, old, cache, downloads] {
         let _ = fs::remove_dir_all(folder);
     }
     Ok(())
+}
+
+/// Checks a file right before use and keeps it open, so that nothing can change it until it is installed.
+fn hold(item: &Item, folder: &Path) -> Result<File, String> {
+    let path = folder.join(&item.name);
+    let read_only = 1; // what other programs may do with it meanwhile
+    let file = OpenOptions::new().read(true).share_mode(read_only).open(&path).map_err(|e| format!("{}: {e}", item.name))?;
+    if checksum(&path).is_ok_and(|sum| sum == item.sha256) {
+        return Ok(file);
+    }
+    drop(file);
+    let _ = fs::remove_file(&path);
+    Err(format!("{} does not match its checksum. Try again to download it once more.", item.name))
 }
 
 /// Takes only the programs the app runs out of a zip.
@@ -339,6 +367,20 @@ mod tests {
             assert!(item.url.starts_with("https://") && item.size > 0 && item.sha256.len() == 64, "{}", item.name);
             assert!(!item.name.contains(['/', '\\']));
         }
+    }
+
+    #[test]
+    fn refuses_a_changed_file() {
+        let folder = std::env::temp_dir().join(format!("moreframes-test-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let item = Item { name: "a.whl".into(), url: String::new(), size: 4, sha256: hex(&Sha256::digest("good")) };
+        fs::write(folder.join("a.whl"), "good").unwrap();
+        let held = hold(&item, &folder).unwrap();
+        assert!(fs::write(folder.join("a.whl"), "evil").is_err(), "it must be locked while it is in use");
+        drop(held);
+        fs::write(folder.join("a.whl"), "evil").unwrap();
+        assert!(hold(&item, &folder).is_err() && !folder.join("a.whl").exists());
+        fs::remove_dir(&folder).unwrap();
     }
 
     /// The real thing, about 3.4 GB: set MOREFRAMES_HOME to an empty folder, then cargo test -- --ignored

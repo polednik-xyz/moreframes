@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -17,6 +18,8 @@ FFPROBE = shutil.which("ffprobe") or "ffprobe"
 _sibling = Path(FFPROBE).with_name("ffmpeg.exe")
 FFMPEG = str(_sibling) if _sibling.exists() else "ffmpeg"
 
+# Files that only list other files (playlists, scripts) could open those, even on a stranger's network share.
+ONLY = ["-format_whitelist", "mov,matroska,avi"]
 STANDARD = [Fraction(n) for n in (24, 25, 30, 48, 50, 60, 90, 100, 120, 144, 240)]
 STANDARD += [f * 1000 / 1001 for f in STANDARD]
 # How much red and blue count towards brightness.
@@ -40,7 +43,7 @@ class Cancelled(Exception):
 
 
 def probe(path):
-    r = subprocess.run([FFPROBE, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+    r = subprocess.run([FFPROBE, "-v", "error", *ONLY, "-show_streams", "-show_format", "-of", "json", str(path)],
                        capture_output=True, creationflags=NO_WINDOW)
     data = json.loads(r.stdout or b"{}")
     streams = data.get("streams", [])
@@ -77,7 +80,7 @@ def probe(path):
 
 def poster(info, at, width, height):
     """One JPEG frame of the clip, shrunk to fit into width x height."""
-    r = subprocess.run([FFMPEG, "-v", "error", "-ss", f"{at:.3f}", "-i", info["path"], "-frames:v", "1", "-vf",
+    r = subprocess.run([FFMPEG, "-v", "error", "-ss", f"{at:.3f}", *ONLY, "-i", info["path"], "-frames:v", "1", "-vf",
                         f"scale='min({int(width)},iw)':'min({int(height)},ih)':force_original_aspect_ratio=decrease",
                         "-f", "mjpeg", "-q:v", "3", "-"], capture_output=True, creationflags=NO_WINDOW)
     return r.stdout
@@ -125,10 +128,15 @@ def make_plan(info, wanted):
     return p
 
 
+def part_path(out):
+    """The name of the result while it is being written."""
+    return out.with_name(out.stem + ".part")
+
+
 def output_path(path, name):
     p = Path(path)
     out, n = p.with_name(f"{p.stem} - {name}.mp4"), 2
-    while out.exists():
+    while out.exists() or part_path(out).exists():
         out, n = p.with_name(f"{p.stem} - {name} ({n}).mp4"), n + 1
     return out
 
@@ -152,7 +160,7 @@ def decode_command(info, *cut):
     vf = f"fps={info['fps']}:start_time=0,crop=trunc(iw/2)*2:trunc(ih/2)*2"
     if info["range"] == "pc":
         vf += ",scale=in_range=pc:out_range=tv"
-    return [FFMPEG, "-v", "error", *cut, "-i", info["path"], "-map", "0:V:0", "-an", "-sn",
+    return [FFMPEG, "-v", "error", *cut, *ONLY, "-i", info["path"], "-map", "0:V:0", "-an", "-sn",
             "-vf", f"{vf},format={pixel_format(info)}", "-f", "rawvideo", "-"]
 
 
@@ -168,8 +176,8 @@ def encode_command(info, rate, out, codec="av1", *cut):
     if info["sar"]:
         vf += f",setsar={info['sar']}"
     return [FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", pixel_format(info), "-s", f"{w}x{h}",
-            "-r", str(rate), "-i", "-", *cut, "-i", info["path"], "-map", "0:v", "-map", "1:a?", "-map_metadata", "1",
-            "-vf", vf, *video, "-preset", "p6", "-rc", "vbr", "-b:v", "0", "-spatial-aq", "1",
+            "-r", str(rate), "-i", "-", *cut, *ONLY, "-i", info["path"], "-map", "0:v", "-map", "1:a?",
+            "-map_metadata", "1", "-vf", vf, *video, "-preset", "p6", "-rc", "vbr", "-b:v", "0", "-spatial-aq", "1",
             "-c:a", audio, *(["-b:a", "256k"] if audio == "aac" else []),
             "-movflags", "+faststart", "-f", "mp4", str(out)]
 
@@ -483,7 +491,10 @@ class Job:
         self._stop.set()
 
     def note(self, text):
-        text = text.replace(str(Path.home()), "%USERPROFILE%")  # logs get pasted into public bug reports
+        # Logs get pasted into public bug reports, so without personal folders, however they are written.
+        text = text.replace("\\\\", "\\").replace(str(Path(self.info["path"]).parent), "...")
+        home = r"[\\/]".join(re.escape(p) for p in re.split(r"[\\/]", str(Path.home())))
+        text = re.sub(home, lambda _: "%USERPROFILE%", text, flags=re.I)
         self.log.append(f"{time.strftime('%H:%M:%S')}  {text}")
 
     def snapshot(self, width, height):
@@ -508,7 +519,7 @@ class Job:
 
     def _guarded(self):
         out = output_path(self.info["path"], self.plan["name"])
-        part = self.part = out.with_name(out.stem + ".part")
+        part = self.part = part_path(out)
         try:
             self._convert(part)
             os.replace(part, out)
