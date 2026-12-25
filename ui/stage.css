@@ -1,0 +1,83 @@
+/* Preview, clip bar and settings */
+@property --split { syntax: "<length>"; inherits: true; initial-value: 0px; }
+#stage { position: relative; overflow: hidden; min-height: 0; border-radius: var(--r); background: var(--well); }
+#stage .layer, #stage .pics { position: absolute; inset: 0; overflow: hidden; }
+#stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+#stage img.crop { inset: auto; left: var(--x); top: var(--y); width: var(--w); height: var(--h); object-fit: cover; }
+#stage .after { clip-path: inset(0 0 0 var(--split)); opacity: 0; transition: opacity .2s; }
+#stage.paired .after { opacity: 1; }
+#stage.magnifies .layer { cursor: zoom-in; }
+#stage.zoomed .layer { cursor: zoom-out; }
+#stage .pics { transition: opacity .25s; }
+#stage.busy .pics { opacity: .7; transition-delay: .3s; }
+
+/* Labels lie on any picture, so they carry their own dark ground in both themes. */
+#stage .tag, #stage .note, #stage .choice { background: rgb(20 20 22 / .86); color: #fff; }
+#stage .tag { position: absolute; top: calc(var(--y) + 10px); padding: 3px 9px; border-radius: 5px; font-size: 13px; opacity: 0; transition: opacity .2s; }
+#stage .before .tag { left: calc(var(--x) + 10px); }
+#stage .after .tag { left: calc(var(--x) + var(--w) - 10px); translate: -100%; }
+#stage.paired .tag { opacity: 1; }
+#stage .note { position: absolute; left: 10px; bottom: 10px; max-width: calc(100% - 150px); padding: 5px 10px; border-radius: 5px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; }
+#stage.busy .note { opacity: 1; transition-delay: .3s; }
+#stage .note.bad { opacity: 1; transition-delay: 0s; color: #ffb9ac; }
+#stage .choice { --text: #fff; --solid: #18181a; --control: rgb(255 255 255 / .16); position: absolute; right: 10px; bottom: 10px; width: 116px; }
+#stage .choice span { height: 26px; }
+#stage .opening { position: absolute; inset: 0; display: grid; place-content: center; }
+
+#stage .divider { position: absolute; left: 0; top: var(--y); width: 24px; height: var(--h); margin-left: -12px; transform: translateX(var(--split)); display: grid; place-content: center; cursor: ew-resize; touch-action: none; opacity: 0; visibility: hidden; transition: opacity .2s, visibility .2s; }
+#stage.paired .divider { opacity: 1; visibility: visible; }
+#stage .divider::before { content: ""; position: absolute; inset: 0 11px; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .45); }
+#stage .knob { position: relative; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: #fff; color: #18181a; box-shadow: 0 0 0 1px rgb(0 0 0 / .45); transition: scale .15s var(--out); }
+#stage .divider:hover .knob { scale: 1.08; }
+#stage .divider:active .knob { scale: .94; }
+#stage .slider { position: absolute; left: var(--x); bottom: 0; width: var(--w); opacity: 0; pointer-events: none; }
+#stage .slider:focus-visible + .divider .knob { outline: 3px solid #fff; outline-offset: 3px; box-shadow: 0 0 0 3px #18181a, 0 0 0 7px #18181a; }
+
+#cut { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 6px; padding: 10px 14px 8px; background: var(--layer); border: 1px solid var(--line); border-radius: var(--r); }
+#cut .row { display: flex; align-items: center; gap: 12px; white-space: nowrap; }
+#cut b { flex: 1; font-weight: 600; }
+#cut .row:last-child { min-height: 24px; font-size: 13px; }
+#cut .row .mono:first-child { flex: 1; }
+#cut button { height: 24px; padding: 0 8px; margin-right: -8px; font-size: 13px; }
+/* Native sliders laid over a drawn track. A moment lies at 12px + part * (width - 24px): the start knob ends there and the
+   end knob begins there, so the two never cover each other. */
+#cut .time { position: relative; height: 38px; }
+#cut .kept { position: absolute; inset: 0; background: var(--control-hover); clip-path: inset(0 calc((1 - var(--end)) * (100% - 24px)) 0 calc(var(--start) * (100% - 24px)) round 5px); }
+#cut .time input { appearance: none; position: absolute; left: 0; bottom: 0; width: calc(100% - 12px); height: 30px; margin: 0; background: none; pointer-events: none; outline: none; }
+#cut .time .at { left: 6px; height: 38px; pointer-events: auto; }
+#cut .time .end { left: 12px; }
+#cut .track { position: absolute; inset: 8px 0 0; border-radius: 5px; background: var(--well); }
+#cut .time input::-webkit-slider-thumb { appearance: none; pointer-events: auto; width: 12px; height: 30px; border-radius: 4px; background: linear-gradient(var(--solid), var(--solid)) center / 2px 12px no-repeat var(--text); cursor: ew-resize; }
+#cut .time .at::-webkit-slider-thumb { height: 38px; border-radius: 0; background: var(--text); clip-path: polygon(0 0, 100% 0, 100% 5px, 7px 11px, 7px 100%, 5px 100%, 5px 11px, 0 5px); }
+#cut .time input:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--text); outline-offset: 2px; }
+#cut .time .at:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; border-radius: 5px; }
+#cut .time { transition: opacity .2s; }
+#cut.off .time { opacity: .4; }
+#cut .time :disabled, #cut .time :disabled::-webkit-slider-thumb { pointer-events: none; }
+
+#right > #settings { display: grid; grid-template-rows: minmax(0, 1fr) auto; padding: 0; overflow: hidden; }
+#settings .options { overflow: auto; padding: 14px 16px 16px; display: grid; align-content: start; gap: 20px; }
+#settings .group { display: grid; gap: 8px; min-width: 0; }
+#settings .title { font-weight: 600; }
+#settings .group > p { font-size: 13px; text-wrap: pretty; }
+#settings .rates { position: relative; }
+#settings .rates .choice { grid-auto-flow: row; grid-template-columns: repeat(4, 1fr); }
+#settings .custom { position: absolute; right: 3px; bottom: 3px; width: calc((100% - 12px) / 4); height: 28px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--text); font: inherit; font-size: 13px; text-align: center; cursor: text; user-select: text; transition: background .15s; }
+#settings .custom::placeholder { color: var(--text); opacity: 1; }
+#settings .custom:hover { background: var(--control); }
+#settings .custom:focus { outline: 2px solid var(--text); outline-offset: -2px; }
+#settings .custom:focus::placeholder { opacity: 0; }
+#settings .custom.on { background: var(--text); color: var(--solid); font-weight: 600; }
+#settings .custom.on:focus { outline-offset: 2px; }
+#settings .ticks { margin-top: 4px; transition: opacity .2s; }
+#settings .ticks.off { opacity: .25; }
+#settings .ticks i { width: var(--tick, 3px); }
+#settings .go { padding: 12px 16px 16px; border-top: 1px solid var(--line); display: grid; gap: 10px; }
+#settings .result { min-height: 40px; display: grid; align-content: center; gap: 2px; min-width: 0; }
+#settings .file { display: flex; min-width: 0; white-space: pre; }
+#settings .message { font-size: 13px; color: var(--muted); text-wrap: pretty; }
+#settings .message.bad { color: var(--bad); }
+#settings .go button { height: 36px; }
+#settings .choice :checked:disabled + span { color: var(--solid); opacity: 1; }
+#settings .choice:has(:checked:disabled) .pill { opacity: .6; }
+@media (max-height: 720px) { #settings .options { gap: 13px; padding: 12px 16px; } #settings .group { gap: 6px; } #settings .ticks { margin-top: 2px; } }

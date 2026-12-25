@@ -1,0 +1,77 @@
+/* Title bar */
+#titlebar { display: flex; align-items: center; font-size: 12px; }
+#titlebar > img { width: 16px; height: 16px; margin: 0 10px 0 14px; }
+#titlebar > img, #titlebar > .name, #gpu > * { pointer-events: none; } /* the bar itself takes the drag */
+#gpu { margin-left: auto; margin-right: 12px; height: 100%; display: flex; align-items: center; gap: 14px; color: var(--muted); white-space: nowrap; }
+#gpu .mono { display: inline-block; font-size: 12px; text-align: right; color: var(--text); }
+.caption { display: flex; align-self: stretch; }
+#gpu[hidden] + .caption { margin-left: auto; }
+.caption button { width: 46px; height: 100%; padding: 0; border: 0; border-radius: 0; background: none; }
+.caption button:active:enabled { scale: none; }
+.caption button:last-child:hover:enabled { background: #c42b1c; color: #fff; }
+.caption button:last-child:active:enabled { background: #a52a1d; color: #fff; }
+.caption button:focus-visible { outline-offset: -4px; }
+.caption svg.icon { stroke-width: 1; }
+
+h1 { font: 600 24px/1.25 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+
+/* A ball in flight: originals in the text colour, the frames between them in amber */
+.flight { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 5px; }
+.flight span { aspect-ratio: 16 / 10; border-radius: 3px; background: var(--well); overflow: hidden; }
+.flight i { display: block; position: relative; height: 100%; border-radius: 3px; background: color-mix(in srgb, var(--text) 16%, transparent); transition: clip-path .2s linear; }
+.flight b { position: absolute; width: 15%; aspect-ratio: 1; translate: -50% -50%; border-radius: 50%; background: var(--text); }
+.flight .new i { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.flight .new b { background: var(--accent); }
+
+/* First run */
+#setup { overflow: auto; display: grid; padding: 0 24px 24px; }
+.setup { width: min(720px, 100%); margin: auto; display: grid; gap: 20px; }
+.setup header p, #empty h1 + p, #drop p { margin-top: 4px; }
+.setup ul { list-style: none; padding: 0; }
+.setup li { position: relative; display: grid; grid-template-columns: auto 1fr auto; align-items: baseline; gap: 0 12px; padding: 12px 16px; line-height: 20px; }
+.setup h2 { font-size: 14px; font-weight: 400; line-height: 20px; }
+.setup .host { color: var(--muted); }
+.setup .state { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.setup .busy .state { color: var(--text); }
+.setup .state .icon { display: inline-block; vertical-align: -3px; margin: -2px 6px -2px 0; color: var(--good); }
+.setup .line { position: absolute; inset: auto 16px 0; height: 2px; background: var(--line); }
+.setup .line i { display: block; height: 100%; background: var(--accent); transform-origin: left; transition: transform .2s linear, opacity .25s .2s; }
+.setup .got .line i { opacity: 0; }
+.setup .star { background: var(--layer); border: 1px solid var(--line); border-radius: var(--r); padding: 16px; margin-bottom: 8px; }
+.star h2 { font: 600 18px/24px "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+.star p, .star .flight { grid-column: 1 / -1; }
+.star p { margin: 4px 0 14px; }
+button.link { display: inline; height: auto; padding: 0; border: 0; background: none !important; line-height: inherit; text-decoration: underline; text-underline-offset: 3px; border-radius: 2px; }
+.setup footer { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; min-height: 62px; }
+.setup footer p { line-height: 20px; font-variant-numeric: tabular-nums; user-select: text; overflow-wrap: anywhere; }
+.setup footer .icon { display: inline-block; vertical-align: -3px; margin-right: 8px; color: var(--bad); }
+
+@media (prefers-reduced-motion: no-preference) {
+/* Installing has no numbers, so the frames keep moving instead */
+[data-phase=install] .ticks i { animation: step 1.6s calc(var(--i) * 13ms) infinite var(--out); }
+@keyframes step { 0%, 60%, 100% { opacity: 1; } 20% { opacity: .35; } }
+/* Finished: the ball flies once through all frames */
+[data-phase=done] .flight i { animation: fly .16s calc(var(--i) * 60ms) backwards; }
+[data-phase=done] .ticks i { animation: rise .16s calc(var(--i) * 4.5ms) backwards var(--out); }
+}
+@keyframes fly { from { opacity: .2; } }
+@keyframes rise { from { transform: scaleY(.1); } }
+
+/* Workspace without videos */
+#work.empty > #left, #work.empty > #right, #work:not(.empty) > #empty { display: none; }
+#left, #right, #empty { animation: appear .2s var(--out); }
+@keyframes appear { from { opacity: 0; } }
+#empty { grid-column: 1 / -1; display: grid; place-content: center; justify-items: center; text-align: center; background: var(--layer); border: 1px solid var(--line); border-radius: var(--r); }
+#empty .flight { width: 420px; margin-bottom: 28px; }
+#empty button { margin: 20px 0 14px; }
+.types { font-size: 13px; }
+
+/* Over everything. The empty workspace already says what to do, so there the overlay is only an outline. */
+#drop, #toast { position: fixed; z-index: 10; transition: opacity .15s, translate .2s var(--out), display .15s allow-discrete; }
+#drop[hidden], #toast[hidden] { opacity: 0; }
+@starting-style { #drop, #toast { opacity: 0; } #toast { translate: 0 -8px; } }
+#drop { inset: 44px 12px 12px; display: grid; place-content: center; text-align: center; pointer-events: none; border: 2px dashed var(--text); border-radius: var(--r); background: color-mix(in srgb, var(--solid) 92%, transparent); }
+#work.empty ~ #drop { background: none; }
+#work.empty ~ #drop > div { display: none; }
+#work:not([hidden], .empty) ~ #toast { left: calc(50% - 174px); max-width: min(560px, 100% - 396px); } /* over the preview, not over the settings */
+#toast { left: 50%; top: 56px; pointer-events: none; transform: translateX(-50%); width: max-content; max-width: min(560px, 100% - 48px); padding: 11px 16px; border-radius: var(--r); background: var(--solid); border: 1px solid var(--line); box-shadow: 0 8px 24px rgb(0 0 0 / .28); overflow-wrap: anywhere; }

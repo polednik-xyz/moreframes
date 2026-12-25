@@ -9,3 +9,5 @@ __pycache__/
 *.mov
 *.mkv
 *.zip
+target/
+src-tauri/gen/
