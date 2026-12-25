@@ -12,6 +12,8 @@
 
 </div>
 
+https://github.com/user-attachments/assets/7b0a0db5-4b72-42bc-b442-232108ce277f
+
 Drop in a video, pick the frame rate, press Convert. MoreFrames generates the missing frames with NVIDIA Video Frame Generation, an AI model from NVIDIA's Video Effects SDK, and works on ordinary files such as MP4, MOV, MKV and WebM. Nothing is uploaded.
 
 ## Flashes stay sharp
@@ -69,6 +71,7 @@ Windows may warn about an unknown publisher, because the app is not signed. The 
 - It does not remove noise or compression that is already in the source video.
 - A letter that appears right after a cut, or a word that changes in front of a moving picture, can be smeared for one or two frames.
 - Very fast motion can still smear, as with every frame generation method.
+- Fast bright lights on a dark background can be mistaken for flashes. There the original frames repeat instead of new ones being drawn.
 
 The reasons behind the technical choices are in [docs/decisions.md](docs/decisions.md).
 
