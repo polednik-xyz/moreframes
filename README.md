@@ -28,7 +28,7 @@ Going from 24 to 60 fps means that four of every five frames you see are new. Fo
 
 ![A title that is on for one frame, step by step: MoreFrames marks the title, makes the first new frame from the frames before and after it, makes the second from the frames next to it, and copies the title from the original](docs/how-it-works.gif)
 
-1. **Is it a flash?** A spot counts as a jump when it is much brighter or darker than everything near it in the other frame. The frames are then lined up and compared again, so that a fast camera pan does not count.
+1. **Is it a flash?** A spot counts as a jump when it is much brighter or darker than everything near it in the other frame. The frames are then lined up and compared again, so that a fast camera pan does not count. Fades and fast hands are sorted out too: a fade keeps going the same way for several frames, and a hand can be found again a little further on.
 2. **Where does the movement come from?** From the frame beyond the flash, if it looks the same without it. Otherwise from the frame next to it, and the flashing area is not taken from the model.
 3. **What happens to the title?** Its pixels are copied from the original frame. It switches on in a single step, as it does in the source, instead of fading in.
 4. **And typed letters?** They are too small for the flash check. They show up because their spot stands still before and after the change, while anything that moves keeps changing.
