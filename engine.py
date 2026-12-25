@@ -359,6 +359,74 @@ def is_flash(a, b):
                  b[..., max(0, dy):h - max(0, -dy), max(0, dx):w - max(0, -dx)])
 
 
+def is_fade(before, a, b, after):
+    """True when a and b are two steps of a fade, such as a transition to white.
+
+    The whole picture gets lighter or darker, the step next to it goes the same way, and what is in the picture
+    stays. At a cut some areas get lighter while others get darker.
+    """
+    way = (b - a).mean().item()
+
+    def step(x, y):
+        """How far the brightness goes the same way from x to y, or 0 when this is not a step of a fade."""
+        d, dx, dy = y - x, x - x.mean(), y - y.mean()
+        alike = (dx * dy).mean() / ((dx ** 2).mean() * (dy ** 2).mean()).sqrt().clamp(min=1e-3)
+        against = ((d if way < 0 else -d) > 8).float().mean()
+        return d.mean().item() * (1 if way > 0 else -1) if alike > 0.4 and against < 0.05 else 0
+
+    return step(a, b) > 5 and max(step(before, a), step(b, after)) > 0.3 * abs(way)
+
+
+def is_movement(before, a, b, after):
+    """True when the jump between a and b is something that moves fast: a waving hand, a whip pan.
+
+    The picture keeps changing about as much before or after, and what is in one frame can be found somewhere near
+    in the other. A title that switches on is nowhere in the frame before.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    def differ(x, y):
+        return (x - y).abs().mean().item()
+
+    def missing(x, y, reach=24):
+        """The share of y that looks like nothing within `reach` pixels in x."""
+        h, w = y.shape[-2:]
+        x, best = F.pad(x, (reach,) * 4, mode="replicate"), torch.full_like(y, 255)
+        for top in range(2 * reach + 1):
+            shifted = x[0, 0, top:top + h].unfold(-1, w, 1).permute(1, 0, 2)[:, None]
+            off = F.avg_pool2d((shifted - y).abs(), 9, 1, 4, count_include_pad=False)
+            best = torch.minimum(best, off.amin(0, keepdim=True))
+        return (best > 30).float().mean().item()
+
+    change = differ(a, b)
+    return (max(differ(before, a), differ(b, after)) > 0.6 * change
+            and max(missing(a, b), missing(b, a)) < 0.02)
+
+
+def title_switches(a, b):
+    """True when a white letter goes on or off next to others that stay, whatever moves behind them.
+
+    Letters that stay keep their outline in place. The edge of a bright sky does not when the camera moves.
+    Takes two `Frame.detail` pictures.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    def edge(x):
+        return -F.max_pool2d(-x, 5, 1, 2) < 190
+
+    change, low, high = (a - b).abs(), torch.minimum(a, b), torch.maximum(a, b)
+    outline = ((change < 10) & (low > 220) & edge(a) & edge(b)).float()
+    switch = (change > 90) & (high > 220) & (F.max_pool2d(outline, 41, 1, 20) > 0)
+    return switch.float().mean().item() > 0.0006
+
+
+def goes_back(before, a, b, after):
+    """True when the picture looks the same again right before or after, as with a strobe."""
+    return bool(min((a - after).abs().mean(), (before - b).abs().mean()) < 0.7 * (a - b).abs().mean())
+
+
 def jump_maps(a, b):
     """How much brighter or darker each pixel is than everything near it in the other thumb, both ways."""
     import torch
@@ -585,13 +653,19 @@ class Job:
             def fill(before, a, b, after):
                 """Write everything from frame a up to frame b, the newest pair but one."""
                 flash, sources = is_flash(a.thumb, b.thumb), None
+                around = [f.thumb for f in (before, a, b, after)] if before and after else None
+                back = bool(around) and goes_back(*around)
+                if flash and around and not back:
+                    flash = not (is_fade(*around) or is_movement(*around) and not title_switches(a.detail, b.detail))
                 switch = switch_mask(before.detail, a.detail, b.detail, after.detail) if before and after else None
                 if flash:
                     sources = flash_source(a, after, b), flash_source(b, before, a)
-                    at = float((n - 1) / src)
-                    self.flashes.append(at)
-                    self.note(f"flash at {int(at // 60)}:{at % 60:06.3f}, "
-                              + ("holding original frames" if sources == (None, None) else "keeping the motion"))
+                    at, held = float((n - 1) / src), sources == (None, None)
+                    is_cut = held and around and not back
+                    if not is_cut:
+                        self.flashes.append(at)
+                    self.note(f"{'cut' if is_cut else 'flash'} at {int(at // 60)}:{at % 60:06.3f}, "
+                              + ("holding original frames" if held else "keeping the motion"))
                 while (t := float(k * step - (n - 1))) < 1 - SNAP:
                     if t < SNAP:
                         write(a.raw)
