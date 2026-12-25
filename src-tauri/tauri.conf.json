@@ -1,0 +1,26 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MoreFrames",
+  "identifier": "xyz.polednik.moreframes",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{
+      "title": "MoreFrames", "width": 1180, "height": 780, "minWidth": 940, "minHeight": 660,
+      "decorations": false, "transparent": true, "shadow": true, "visible": false
+    }],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; object-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["../ui/icon.ico"],
+    "publisher": "polednik-xyz",
+    "copyright": "MIT licence",
+    "shortDescription": "Smoother, cleaner and larger video",
+    "resources": { "../engine.py": "engine.py", "../worker.py": "worker.py" },
+    "windows": { "nsis": { "installMode": "currentUser", "installerIcon": "../ui/icon.ico", "installerHooks": "uninstall.nsh" } }
+  }
+}

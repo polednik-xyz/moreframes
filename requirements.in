@@ -3,4 +3,3 @@
 torch==2.11.0+cu128
 nvidia-vfx==0.2.1.0
 numpy==2.5.5
-pywebview==6.2.1

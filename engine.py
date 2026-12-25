@@ -1,7 +1,8 @@
-"""Raises the frame rate of a video with NVIDIA Video Frame Generation (RTX 40/50)."""
+"""Raises the frame rate of a video and cleans up and enlarges its picture, with NVIDIA's video models."""
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -11,11 +12,14 @@ from fractions import Fraction
 from pathlib import Path
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-LOG = Path.home() / ".moreframes" / "ffmpeg.log"
+HOME = Path(os.environ.get("MOREFRAMES_HOME") or Path.home() / ".moreframes")
+LOG = HOME / "ffmpeg.log"
 FFPROBE = shutil.which("ffprobe") or "ffprobe"
 _sibling = Path(FFPROBE).with_name("ffmpeg.exe")
 FFMPEG = str(_sibling) if _sibling.exists() else "ffmpeg"
 
+# Files that only list other files (playlists, scripts) could open those, even on a stranger's network share.
+ONLY = ["-format_whitelist", "mov,matroska,avi"]
 STANDARD = [Fraction(n) for n in (24, 25, 30, 48, 50, 60, 90, 100, 120, 144, 240)]
 STANDARD += [f * 1000 / 1001 for f in STANDARD]
 # How much red and blue count towards brightness.
@@ -24,6 +28,8 @@ MATRICES = {"bt709": HD, "smpte170m": SD, "bt470bg": SD, "bt2020nc": UHD}
 MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac"}
 SNAP = 0.02  # closer than this to a real frame: use the real frame
 CODECS = ("av1", "h264")
+CLEAN = (None, "DENOISE_LOW", "DENOISE_MEDIUM", "DENOISE_ULTRA")  # off, light, medium, strong
+SIZES = {1080: "1080p", 1440: "1440p", 2160: "4K"}  # by the short side, so upright videos work too
 # bytes from ffmpeg, the model's input, and its brightness at a short side of 90 and 720 pixels
 Frame = namedtuple("Frame", "raw rgb thumb detail")
 
@@ -37,7 +43,7 @@ class Cancelled(Exception):
 
 
 def probe(path):
-    r = subprocess.run([FFPROBE, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+    r = subprocess.run([FFPROBE, "-v", "error", *ONLY, "-show_streams", "-show_format", "-of", "json", str(path)],
                        capture_output=True, creationflags=NO_WINDOW)
     data = json.loads(r.stdout or b"{}")
     streams = data.get("streams", [])
@@ -65,16 +71,17 @@ def probe(path):
         "ten_bit": "10" in v.get("pix_fmt", "") or "12" in v.get("pix_fmt", ""),
         "range": "pc" if v.get("color_range") == "pc" else "tv",
         "matrix": MATRICES.get(v.get("color_space"), HD if min(w, h) >= 720 else SD),
+        "hdr": v.get("color_transfer") in ("smpte2084", "arib-std-b67"),
         "tags": {k: v[k] for k in ("color_space", "color_primaries", "color_transfer")
                  if v.get(k) not in (None, "unknown", "reserved", "gbr")},
         "audio": [s["codec_name"] for s in streams if s["codec_type"] == "audio" and "codec_name" in s],
     }
 
 
-def poster(info):
-    """One JPEG frame of the clip for the preview."""
-    r = subprocess.run([FFMPEG, "-v", "error", "-ss", str(info["duration"] * 0.3), "-i", info["path"],
-                        "-frames:v", "1", "-vf", "scale=1200:1200:force_original_aspect_ratio=decrease",
+def poster(info, at, width, height):
+    """One JPEG frame of the clip, shrunk to fit into width x height."""
+    r = subprocess.run([FFMPEG, "-v", "error", "-ss", f"{at:.3f}", *ONLY, "-i", info["path"], "-frames:v", "1", "-vf",
+                        f"scale='min({int(width)},iw)':'min({int(height)},ih)':force_original_aspect_ratio=decrease",
                         "-f", "mjpeg", "-q:v", "3", "-"], capture_output=True, creationflags=NO_WINDOW)
     return r.stdout
 
@@ -85,11 +92,52 @@ def target_rate(src, wanted):
     return Fraction(wanted) * (Fraction(1000, 1001) if ntsc else 1)
 
 
-def output_path(path, wanted):
+def make_plan(info, wanted):
+    """Fills in and checks what the user asked for.
+
+    `wanted` may hold fps (0 keeps the frame rate), size (0 keeps it, or a key of SIZES), clean (0-3), codec, and
+    start and end in seconds. Returns it with the output's rate, picture and name.
+    """
+    p = {"fps": 0, "size": 0, "clean": 0, "codec": "av1", "start": 0, "end": 0, **wanted}
+    if p["codec"] not in CODECS or p["size"] not in (0, *SIZES) or p["clean"] not in range(len(CLEAN)):
+        raise Failed("These settings are not valid.")
+    if info["hdr"] and (p["size"] or p["clean"]):
+        raise Failed("Clean-up and a larger size work only with SDR video. This one is HDR.")
+    p["start"] = max(0, float(p["start"]))
+    p["end"] = min(info["duration"], float(p["end"]) or info["duration"])
+    if p["end"] - p["start"] < 0.1:
+        raise Failed("The selected part is too short.")
+    p["rate"] = target_rate(info["fps"], int(p["fps"])) if p["fps"] else info["fps"]
+    if p["rate"] < info["fps"] or p["rate"] > 240:
+        raise Failed("The new frame rate has to be higher than the original one, up to 240.")
+    short = min(info["width"], info["height"])
+    if p["size"] <= short:
+        p["size"] = 0
+    grow = p["size"] / short if p["size"] else 1
+    out = p["picture"] = {**info, "duration": p["end"] - p["start"],
+                          "width": info["width"], "height": info["height"]}
+    if p["size"]:  # steps of 8, so that 854x480 becomes 1920x1080 and not 1922x1080
+        out["width"], out["height"] = (round(info[k] * grow / 8) * 8 for k in ("width", "height"))
+    if max(out["width"], out["height"]) > 8192:
+        raise Failed("The result would be wider than 8192 pixels, which the graphics card cannot encode.")
+    if p["size"] and "color_space" not in info["tags"]:
+        # Players guess the colours of an unmarked video from its size, so a larger one would change colour.
+        out["tags"] = {**info["tags"], "color_space": "bt709" if info["matrix"] == HD else "smpte170m"}
+    p["name"] = " ".join(filter(None, (f"{p['fps']}fps" if p["fps"] else "", SIZES.get(p["size"], ""),
+                                       "clean" if p["clean"] else ""))) or "cut"
+    return p
+
+
+def part_path(out):
+    """The name of the result while it is being written."""
+    return out.with_name(out.stem + ".part")
+
+
+def output_path(path, name):
     p = Path(path)
-    out, n = p.with_name(f"{p.stem} - {wanted}fps.mp4"), 2
-    while out.exists():
-        out, n = p.with_name(f"{p.stem} - {wanted}fps ({n}).mp4"), n + 1
+    out, n = p.with_name(f"{p.stem} - {name}.mp4"), 2
+    while out.exists() or part_path(out).exists():
+        out, n = p.with_name(f"{p.stem} - {name} ({n}).mp4"), n + 1
     return out
 
 
@@ -103,15 +151,20 @@ def pixel_format(info):
     return "yuv420p10le" if info["ten_bit"] else "yuv420p"
 
 
-def decode_command(info):
+def cut(plan):
+    """ffmpeg's options for reading only the selected part."""
+    return ["-ss", f"{plan['start']:.3f}", "-t", f"{plan['end'] - plan['start']:.3f}"]
+
+
+def decode_command(info, *cut):
     vf = f"fps={info['fps']}:start_time=0,crop=trunc(iw/2)*2:trunc(ih/2)*2"
     if info["range"] == "pc":
         vf += ",scale=in_range=pc:out_range=tv"
-    return [FFMPEG, "-v", "error", "-i", info["path"], "-map", "0:V:0", "-an", "-sn",
+    return [FFMPEG, "-v", "error", *cut, *ONLY, "-i", info["path"], "-map", "0:V:0", "-an", "-sn",
             "-vf", f"{vf},format={pixel_format(info)}", "-f", "rawvideo", "-"]
 
 
-def encode_command(info, rate, out, codec="av1"):
+def encode_command(info, rate, out, codec="av1", *cut):
     w, h = info["width"], info["height"]
     video = {"av1": ["-c:v", "av1_nvenc", "-cq", "30"], "h264": ["-c:v", "h264_nvenc", "-cq", "23"],
              "hevc": ["-c:v", "hevc_nvenc", "-tag:v", "hvc1", "-cq", "23"]}[output_codec(info, rate, codec)]
@@ -123,8 +176,8 @@ def encode_command(info, rate, out, codec="av1"):
     if info["sar"]:
         vf += f",setsar={info['sar']}"
     return [FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", pixel_format(info), "-s", f"{w}x{h}",
-            "-r", str(rate), "-i", "-", "-i", info["path"], "-map", "0:v", "-map", "1:a?", "-map_metadata", "1",
-            "-vf", vf, *video, "-preset", "p6", "-rc", "vbr", "-b:v", "0", "-spatial-aq", "1",
+            "-r", str(rate), "-i", "-", *cut, *ONLY, "-i", info["path"], "-map", "0:v", "-map", "1:a?",
+            "-map_metadata", "1", "-vf", vf, *video, "-preset", "p6", "-rc", "vbr", "-b:v", "0", "-spatial-aq", "1",
             "-c:a", audio, *(["-b:a", "256k"] if audio == "aac" else []),
             "-movflags", "+faststart", "-f", "mp4", str(out)]
 
@@ -192,6 +245,85 @@ class Colors:
                 for size in ((self.h, self.w), (self.h // 2, self.w // 2)))
         m = torch.cat((y, c, c))
         return (a * m + b * (1 - m)).round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
+
+
+class Enhancer:
+    """Cleans up and enlarges raw frames with NVIDIA Video Super Resolution, before any frames are generated.
+
+    That order is quicker, because only the original frames are processed, and the generated ones then come from a
+    clean picture.
+    """
+
+    def __init__(self, info, plan):
+        from nvvfx import ImageEncoding, QualityLevel, VideoSuperRes
+        self.source, self.target, self.effects = Colors(info), Colors(plan["picture"]), []
+        steps = [(CLEAN[plan["clean"]], self.source)] if plan["clean"] else []
+        if plan["size"]:  # the high-bitrate model leaves grain alone, the usual one also removes compression blocks
+            steps.append(("ULTRA" if plan["clean"] else "HIGHBITRATE_ULTRA", self.target))
+        try:
+            for quality, size in steps:
+                fx = VideoSuperRes(quality=QualityLevel[quality], image_encoding=ImageEncoding.RGB10A2)
+                self.effects.append(fx)
+                fx.output_width, fx.output_height = size.w, size.h
+                fx.load()
+        except Exception as e:
+            self.close()
+            raise Failed(f"The graphics card could not start the clean-up model. ({e})") from e
+
+    def rgb(self, raw):
+        import torch
+        x = self.source.to_rgb(raw)
+        for fx in self.effects:
+            x = torch.from_dlpack(fx.run(x).image).contiguous()  # its rows are padded at some widths
+        return x
+
+    def __call__(self, raw):
+        return self.target.to_yuv(self.rgb(raw))
+
+    def close(self):
+        for fx in self.effects:
+            fx.close()
+
+
+def png(packed, width, height, center=None):
+    """A packed frame as PNG: shrunk to fit into width x height, or that many pixels cut out around `center`."""
+    import struct
+    import zlib
+    import torch
+    import torch.nn.functional as F
+    x = torch.stack([(packed.long() >> s) & 1023 for s in (0, 10, 20)])[None].float()
+    h, w = x.shape[-2:]
+    if center:
+        cw, ch = min(width, w), min(height, h)
+        left, top = (max(0, min(n - c, round(at * n - c / 2))) for at, n, c in ((center[0], w, cw), (center[1], h, ch)))
+        x = x[..., top:top + ch, left:left + cw]
+    elif (scale := min(width / w, height / h)) < 1:
+        x = F.interpolate(x, (max(1, round(h * scale)), max(1, round(w * scale))), mode="area")
+    x = (x[0] * 255 / 1023).round().byte().permute(1, 2, 0)
+    h, w = x.shape[:2]
+    rows = torch.cat((torch.zeros(h, 1, dtype=torch.uint8), x.reshape(h, -1).cpu()), 1).numpy().tobytes()
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
+
+
+def compare(info, enhancer, at, width, height, center=None):
+    """The same frame before and after the enhancer, as two PNGs. See `png` for the size and `center`."""
+    import torch
+    import torch.nn.functional as F
+    r = subprocess.run([*decode_command(info, "-ss", f"{at:.3f}")[:-1], "-frames:v", "1", "-"], capture_output=True,
+                       creationflags=NO_WINDOW)
+    if len(r.stdout) != enhancer.source.size:
+        raise Failed("This frame could not be read.")
+    after = enhancer.rgb(r.stdout)
+    x = enhancer.source.to_rgb(r.stdout).long()
+    x = torch.stack([(x >> s) & 1023 for s in (0, 10, 20)])[None].float()
+    x = F.interpolate(x, after.shape, mode="bicubic").clamp(0, 1023).round().long()[0]
+    before = (x[0] | x[1] << 10 | x[2] << 20 | 3 << 30).to(torch.uint32)
+    return [png(p, width, height, center) for p in (before, after)]
 
 
 def is_empty(thumb):
@@ -341,13 +473,13 @@ def flash_source(near, partner, across):
 class Job:
     """One conversion running in its own thread; read `status()` for progress."""
 
-    def __init__(self, info, wanted, codec="av1"):
-        self.info, self.wanted, self.codec = info, wanted, codec
+    def __init__(self, info, wanted):
+        self.info, self.plan = info, make_plan(info, wanted)
         self.state, self.message, self.output = "running", "", None
         self.done_frames, self.started = 0, None
         self.generated, self.held, self.flashes, self.log, self.part = 0, 0, [], [], None
-        self.rate = target_rate(info["fps"], wanted)
-        self.total = max(1, math.ceil(info["duration"] * self.rate))
+        self.picture, self.rate, self.last = self.plan["picture"], self.plan["rate"], None
+        self.total = max(1, math.ceil(self.picture["duration"] * self.rate))
         self._stop = threading.Event()
         self.thread = threading.Thread(target=self._guarded, daemon=True)
 
@@ -359,8 +491,15 @@ class Job:
         self._stop.set()
 
     def note(self, text):
-        text = text.replace(str(Path.home()), "%USERPROFILE%")  # logs get pasted into public bug reports
+        # Logs get pasted into public bug reports, so without personal folders, however they are written.
+        text = text.replace("\\\\", "\\").replace(str(Path(self.info["path"]).parent), "...")
+        home = r"[\\/]".join(re.escape(p) for p in re.split(r"[\\/]", str(Path.home())))
+        text = re.sub(home, lambda _: "%USERPROFILE%", text, flags=re.I)
         self.log.append(f"{time.strftime('%H:%M:%S')}  {text}")
+
+    def snapshot(self, width, height):
+        """The newest finished frame as a small PNG."""
+        return png(Colors(self.picture).to_rgb(self.last), width, height) if self.last else None
 
     def status(self, seen=0):
         """`seen` is how many log lines the caller already has."""
@@ -376,11 +515,11 @@ class Job:
         return {"state": self.state, "progress": 1 if self.state == "done" else progress, "eta": eta, "speed": speed,
                 "message": self.message, "output": str(self.output) if self.output else None, "size": size,
                 "frames": self.done_frames, "total": self.total, "generated": self.generated, "held": self.held,
-                "flashes": [t / self.info["duration"] for t in self.flashes], "log": self.log[seen:]}
+                "flashes": [t / self.picture["duration"] for t in self.flashes], "log": self.log[seen:]}
 
     def _guarded(self):
-        out = output_path(self.info["path"], self.wanted)
-        part = self.part = out.with_name(out.stem + ".part")
+        out = output_path(self.info["path"], self.plan["name"])
+        part = self.part = part_path(out)
         try:
             self._convert(part)
             os.replace(part, out)
@@ -405,18 +544,25 @@ class Job:
         import torch
         from nvvfx import VideoFrameGeneration as VFG
 
-        w, h, src = self.info["width"], self.info["height"], self.info["fps"]
-        try:
-            fx = VFG(VFG.Mode.HIGH, image_encoding=VFG.ImageEncoding.RGB10A2)
-            fx.input_width, fx.input_height = w, h
-            fx.automatic_shot_change_detection_enabled = True
-            fx.load()
-        except Exception as e:
-            raise Failed(f"The graphics card could not start the model. It needs a GeForce RTX 40 or 50. ({e})") from e
+        w, h, src = self.picture["width"], self.picture["height"], self.info["fps"]
+        fx = enhance = None
+        if self.rate != src:
+            try:
+                fx = VFG(VFG.Mode.HIGH, image_encoding=VFG.ImageEncoding.RGB10A2)
+                fx.input_width, fx.input_height = w, h
+                fx.automatic_shot_change_detection_enabled = True
+                fx.load()
+            except Exception as e:
+                raise Failed(f"The graphics card could not start the model. It needs a GeForce RTX 40 or 50. ({e})") from e
+        if self.plan["size"] or self.plan["clean"]:
+            enhance = Enhancer(self.info, self.plan)
 
         LOG.parent.mkdir(exist_ok=True)
-        colors, step, k, n = Colors(self.info), src / self.rate, 0, 0
-        decode, encode = decode_command(self.info), encode_command(self.info, self.rate, part, self.codec)
+        colors, step, k, n = Colors(self.picture), src / self.rate, 0, 0
+        source = enhance.source if enhance else colors
+        part_of = cut(self.plan) if self.picture["duration"] < self.info["duration"] else []
+        decode = decode_command(self.info, *part_of)
+        encode = encode_command(self.picture, self.rate, part, self.plan["codec"], *part_of)
         self.note(f"model ready, {w}x{h}, {float(src):.3f} -> {float(self.rate):.3f} fps, {self.total} frames")
         for name, command in (("decode", decode), ("encode", encode)):
             self.note(f"{name}: {subprocess.list2cmdline(['ffmpeg', *command[1:]])}")
@@ -430,7 +576,7 @@ class Job:
                     raise Cancelled
                 enc.stdin.write(frame)
                 k += 1
-                self.done_frames = k
+                self.done_frames, self.last = k, frame
 
             def generate(a, b, t):
                 self.generated += 1
@@ -469,16 +615,24 @@ class Job:
                 self.started = time.monotonic()
                 before = a = b = None  # the newest frame waits one round, so that a flash can look past itself
                 while True:
-                    raw = dec.stdout.read(colors.size)
-                    new = colors.frame(raw) if len(raw) == colors.size else None
+                    raw = dec.stdout.read(source.size)
+                    whole = len(raw) == source.size
+                    if whole and enhance:
+                        raw = enhance(raw)
+                    if not fx:  # the frame rate stays, so there is nothing to look for between the frames
+                        if not whole:
+                            break
+                        write(raw)
+                        continue
+                    new = colors.frame(raw) if whole else None
                     if a:
                         fill(before, a, b, new)
                     if not new:
                         break
                     before, a, b, n = a, b, new, n + 1 if b else 0
-                if not b:
+                if not k and not b:
                     raise Failed("No frames could be read from this video.")
-                while k * step < n + 1:
+                while b and k * step < n + 1:
                     write(b.raw)
                 enc.stdin.close()
                 if dec.wait() or enc.wait():
@@ -493,6 +647,7 @@ class Job:
                     if p.poll() is None:
                         p.kill()
                     p.wait()
-                fx.close()
+                for effect in filter(None, (fx, enhance)):
+                    effect.close()
                 before = a = b = new = None
                 torch.cuda.empty_cache()

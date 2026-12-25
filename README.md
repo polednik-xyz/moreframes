@@ -2,19 +2,19 @@
 
 # MoreFrames
 
-**Turn 24 fps video into smooth 60, 120 or 240 fps on your own graphics card.**
+**Smoother, cleaner and larger video on your own graphics card.**
 
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-1c1b19?style=flat-square) ![GeForce RTX 40 and 50](https://img.shields.io/badge/GeForce-RTX%2040%20%7C%2050-1c1b19?style=flat-square) ![Output AV1 or H.264](https://img.shields.io/badge/output-AV1%20%7C%20H.264-1c1b19?style=flat-square) [![MIT licence](https://img.shields.io/badge/licence-MIT-ffb01f?style=flat-square)](LICENSE)
 
 [Download](https://github.com/polednik-xyz/moreframes/releases/latest) · [How it works](#how-it-works) · [Install](#install) · [Limits](#limits)
 
-<img src="docs/screenshot.png" width="760" alt="MoreFrames converting a clip to 60 fps, with progress, detected flashes, a log and live GPU load">
+<img src="docs/screenshot.png" width="860" alt="MoreFrames with three videos in a queue: a before and after preview, and settings for frame rate, clean-up, size and format">
 
 </div>
 
 https://github.com/user-attachments/assets/7b0a0db5-4b72-42bc-b442-232108ce277f
 
-Drop in a video, pick the frame rate, press Convert. MoreFrames generates the missing frames with NVIDIA Video Frame Generation, an AI model from NVIDIA's Video Effects SDK, and works on ordinary files such as MP4, MOV, MKV and WebM. Nothing is uploaded.
+Drop in your videos, choose what to do and press Convert. MoreFrames draws new frames for up to 240 fps, removes noise and compression blocks, and enlarges the picture up to 4K. It uses the AI models from NVIDIA's Video Effects SDK and works on ordinary files such as MP4, MOV, MKV and WebM. Nothing is uploaded.
 
 ## Flashes stay sharp
 
@@ -35,40 +35,54 @@ Going from 24 to 60 fps means that four of every five frames you see are new. Fo
 
 What was tried and dropped, and why, is in [docs/decisions.md](docs/decisions.md).
 
+## Clean-up and larger sizes
+
+Clean-up and enlarging use RTX Video Super Resolution, NVIDIA's model for finished video. DLSS in games does a similar job, but it also gets exact motion from the game, which a video does not have. So the model can remove noise and blocks and sharpen edges, but it cannot bring back detail that the file no longer contains. The preview shows any frame before and after, so you can judge it on your own video first.
+
+Frames are cleaned and enlarged first and the new ones are drawn after that, so they come from the better picture.
+
 ## Features
 
+- **Several videos in a row.** Add as many as you like, they convert one after another.
+- **Trim.** Convert only the part you need.
 - **Any target** from 25 to 240 fps, with buttons for 48, 60, 90, 120, 144 and 240.
 - **Small files.** AV1 by default. H.264 is there for older phones, TVs and video editors, at about 2 to 2.5 times the size.
-- **Original frames are not altered.** Every original frame that falls exactly on a step of the new frame rate goes to the encoder unchanged. From 24 fps that is all of them at 48, 120 and 240, and every second one at 60.
+- **Original frames are not altered** when clean-up and size are off. Every original frame that falls exactly on a step of the new frame rate goes to the encoder unchanged. From 24 fps that is all of them at 48, 120 and 240, and every second one at 60.
 - **Clean cuts.** At a cut it shows an original frame, so two shots do not melt together.
 - **Everything visible.** Speed, estimated size, every detected flash, the exact ffmpeg commands, and live GPU load, VRAM, temperature and power.
 - **Sound, HDR and phone-clip rotation** are kept.
-- **Your file is safe.** The result is saved next to it as `name - 60fps.mp4`.
+- **Your file is safe.** The result is saved next to it, for example as `name - 60fps 4K.mp4`.
 
 ## Install
 
 You need Windows 10 or 11, a **GeForce RTX 40 or 50** and a current [NVIDIA driver](https://www.nvidia.com/drivers).
 
-1. Install [uv](https://docs.astral.sh/uv/) and [FFmpeg](https://ffmpeg.org/download.html). In a terminal:
+1. Download the file ending in `setup.exe` from [Releases](https://github.com/polednik-xyz/moreframes/releases/latest) and run it. It is not signed, so Windows may warn you. Choose "More info", then "Run anyway".
+2. On first start, press **Download and install**. MoreFrames fetches everything it needs, about 3.4 GB, and shows each part and where it comes from: NVIDIA's models from `pypi.nvidia.com`, PyTorch from `download.pytorch.org`, FFmpeg and Python from GitHub, and small libraries from PyPI. Every file has to match a checksum that is part of the app.
 
-   ```powershell
-   winget install astral-sh.uv
-   ```
+Everything goes into `%USERPROFILE%\.moreframes`, about 5 GB. To remove it as well when you uninstall, tick "Delete the application data".
 
-   ```powershell
-   winget install Gyan.FFmpeg
-   ```
+If you used version 1, you can delete its folder and `%USERPROFILE%\.moreframes\venv`.
 
-2. Download `MoreFrames.zip` from [Releases](https://github.com/polednik-xyz/moreframes/releases/latest) and unzip it.
-3. Run `MoreFrames.bat`. You can also drag a video onto it.
+## Build it yourself
 
-The first launch downloads about 3 GB of libraries into `%USERPROFILE%\.moreframes`. NVIDIA's package comes straight from NVIDIA (`pypi.nvidia.com`), PyTorch from `download.pytorch.org` and the rest from PyPI. After that the app opens right away.
+You need [Rust](https://rustup.rs), Microsoft's C++ build tools and [Node.js](https://nodejs.org).
 
-Windows may warn about an unknown publisher, because the app is not signed. The whole source is in this repository.
+```powershell
+npx @tauri-apps/cli@2.13.1 build
+```
+
+| Part | What it does |
+|---|---|
+| `src-tauri/` | the desktop window, the first-run download and the installer, in Rust with Tauri |
+| `ui/` | the interface, plain HTML, CSS and JavaScript |
+| `engine.py` | all video work |
+| `worker.py` | connects the two |
+| `runtime.json` | every file downloaded on first start, with its checksum, written by `tools/lock.py` |
 
 ## Limits
 
-- It does not remove noise or compression that is already in the source video.
+- Clean-up and enlarging work only with SDR video, not HDR.
 - A letter that appears right after a cut, or a word that changes in front of a moving picture, can be smeared for one or two frames.
 - Very fast motion can still smear, as with every frame generation method.
 - Fast bright lights on a dark background can be mistaken for flashes. There the original frames repeat instead of new ones being drawn.

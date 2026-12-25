@@ -15,11 +15,20 @@
 - **Evening out the lighting before generating was tried and dropped.** It scored best on artificial flashes, but on real footage it damaged letters when one word replaced another. The method above was checked by hiding real frames next to flashes in two music videos.
 - **For 23.976 and 29.97 fps clips, 60 means exactly 59.94**, so new frames land evenly between the real ones.
 - **AV1 is the default output, H.264 is the option for compatibility.** Every card that can run the model (RTX 40 and 50) can encode AV1, and the file is about half the size or less. The quality settings are 30 for AV1 and 23 for H.264. H.264 stops at 4K60 in 8 bits, so above that and for HDR the option writes HEVC.
-- **The app is Python, not Rust.** Python itself takes only a tiny part of the time. The rest is the NVIDIA model, the video encoder and copying frames, which a rewrite would not speed up.
+- **The window is Rust, the video work is Python.** A small Tauri app installs like any other program, can download everything else by itself and gives a native see-through window. Rewriting `engine.py` in Rust would save almost no time, because the time goes into the NVIDIA model, the video encoder and copying frames. The two talk over stdin and stdout, one line of JSON each way, so no port is opened. When the window closes or crashes, the input ends, and the engine cancels its work and removes the unfinished file.
+- **Clean and enlarge first, then draw new frames.** Only the original frames go through Video Super Resolution, and the new ones come from the better picture. With clean-up off, the "high bitrate" model is used for enlarging because it leaves grain alone. HDR is not supported there, because the model was made for SDR and this was not tested.
+- **An enlarged video without a colour tag gets one.** Players guess the colours of an unmarked video from its size, so 480p enlarged to 1080p would change colour.
+- **DLSS itself cannot be used on a video.** It needs motion and depth from a game engine. RTX Video Super Resolution is NVIDIA's counterpart for finished video.
+- **The see-through background is drawn by Windows and only on Windows 11 22H2 or newer.** On older versions it makes the window lag while it is being moved, so they get a solid background.
 - **GPU numbers come from one short `nvidia-smi` call per second.** A single looping call keeps running if the app is killed, and its output arrives late.
 - **The log shows `%USERPROFILE%` instead of the real folder**, because people paste logs into public bug reports.
-- **Every library is locked to its checksum** in `requirements.txt`, because packages come from three servers and a file swapped on any of them must not install. To change a version, edit `requirements.in`, run the command below and test again:
+- **Everything the app downloads is locked to its checksum** in `runtime.json`, which is built into the program. The files come from four servers, and a file swapped on any of them must not install. To change a version, edit `requirements.in` or the versions in `tools/lock.py`, run the command below and test again. People who already have the app get the new files on the next start.
 
   ```powershell
-  uv pip compile requirements.in -o requirements.txt --python-version 3.12 --python-platform windows --index-strategy unsafe-best-match --generate-hashes --emit-index-url --only-binary nvidia-vfx
+  uv run tools/lock.py
   ```
+- **The first-run download runs only after a click**, because one part is NVIDIA's own software with its own licence, and because of its size.
+- **ffmpeg may open only mp4/mov, mkv/webm and avi** (`ONLY` in `engine.py`). It picks the format by content, so a playlist renamed to `.mp4` could make it open a file on a stranger's network share.
+- **`worker.py` reads requests from a copy of stdin and gives everyone else an empty one.** numpy looks at stdin while it loads, and Windows makes it wait for our pending read, which froze the whole engine.
+- **Release installers are built by GitHub** (`.github/workflows/build.yml`), not on a personal computer, because Rust programs contain paths of the machine that built them. Download the `installer` artifact of the tag's run and attach it to the release.
+- **The installer is not signed.** A certificate costs money every year, so Windows SmartScreen may warn. The README says so.
