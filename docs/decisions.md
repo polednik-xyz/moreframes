@@ -2,6 +2,7 @@
 
 - **No NVIDIA files in this repository or in the release zip.** `nvidia-vfx` is proprietary and its licence does not allow copying it into public repositories. The first launch downloads it from NVIDIA's own package server. For the same reason there is no single `.exe` with everything inside.
 - **No speed or quality results in public.** NVIDIA's licence does not allow publishing test results of `nvidia-vfx` without its written permission. That covers the README, this file, pull requests, releases and posts.
+- **No music-video footage or songs in this repository.** The research exceptions in copyright law cover only as much of a work as the research needs, and a showreel with a song goes beyond that. Every picture here uses footage generated for this project.
 - **MIT, not GPL.** NVIDIA's licence forbids using the package in a way that would put it under an open-source licence. A permissive licence for our code avoids that question.
 - **ffmpeg is a separate program** that the user installs. It is not bundled.
 - **`nvidia-vfx` is pinned to 0.2.1.0**, the version that was tested. It is an alpha release, so test before raising it.

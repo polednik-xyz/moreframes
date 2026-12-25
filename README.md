@@ -6,7 +6,7 @@
 
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-1c1b19?style=flat-square) ![GeForce RTX 40 and 50](https://img.shields.io/badge/GeForce-RTX%2040%20%7C%2050-1c1b19?style=flat-square) ![Output AV1 or H.264](https://img.shields.io/badge/output-AV1%20%7C%20H.264-1c1b19?style=flat-square) [![MIT licence](https://img.shields.io/badge/licence-MIT-ffb01f?style=flat-square)](LICENSE)
 
-[Download](https://github.com/polednik-xyz/moreframes/releases/latest) · [Install](#install) · [Limits](#limits)
+[Download](https://github.com/polednik-xyz/moreframes/releases/latest) · [How it works](#how-it-works) · [Install](#install) · [Limits](#limits)
 
 <img src="docs/screenshot.png" width="760" alt="MoreFrames converting a clip to 60 fps, with progress, detected flashes, a log and live GPU load">
 
@@ -20,11 +20,24 @@ Blinking titles and flashes usually confuse frame generation: it fades them in a
 
 ![The same generated frame twice: a half-visible title from the model on its own, and a sharp title from MoreFrames](docs/flash.png)
 
+## How it works
+
+Going from 24 to 60 fps means that four of every five frames you see are new. For ordinary movement the model compares two neighbouring frames and draws what lies between them. That only works when the difference really is movement. A flash or a typed letter does not move, it switches, so MoreFrames looks for switches first and handles them separately.
+
+![A title that is on for one frame, step by step: MoreFrames marks the title, makes the first new frame from the frames before and after it, makes the second from the frames next to it, and copies the title from the original](docs/how-it-works.gif)
+
+1. **Is it a flash?** A spot counts as a jump when it is much brighter or darker than everything near it in the other frame. The frames are then lined up and compared again, so that a fast camera pan does not count.
+2. **Where does the movement come from?** From the frame beyond the flash, if it looks the same without it. Otherwise from the frame next to it, and the flashing area is not taken from the model.
+3. **What happens to the title?** Its pixels are copied from the original frame. It switches on in a single step, as it does in the source, instead of fading in.
+4. **And typed letters?** They are too small for the flash check. They show up because their spot stands still before and after the change, while anything that moves keeps changing.
+
+What was tried and dropped, and why, is in [docs/decisions.md](docs/decisions.md).
+
 ## Features
 
 - **Any target** from 25 to 240 fps, with buttons for 48, 60, 90, 120, 144 and 240.
 - **Small files.** AV1 by default. H.264 is there for older phones, TVs and video editors, at about 2 to 2.5 times the size.
-- **Original frames are kept.** They go to the encoder unchanged; only the frames between them are new.
+- **Original frames are not altered.** Every original frame that falls exactly on a step of the new frame rate goes to the encoder unchanged. From 24 fps that is all of them at 48, 120 and 240, and every second one at 60.
 - **Clean cuts.** At a cut it shows an original frame, so two shots do not melt together.
 - **Everything visible.** Speed, estimated size, every detected flash, the exact ffmpeg commands, and live GPU load, VRAM, temperature and power.
 - **Sound, HDR and phone-clip rotation** are kept.
