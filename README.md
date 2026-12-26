@@ -52,6 +52,7 @@ Frames are cleaned and enlarged first and the new ones are drawn after that, so 
 - **Everything visible.** Speed, estimated size, every detected flash, the exact ffmpeg commands, and live GPU load, VRAM, temperature and power.
 - **Sound, HDR and phone-clip rotation** are kept.
 - **Your file is safe.** The result is saved next to it, for example as `name - 60fps 4K.mp4`.
+- **Tells you about new versions.** At start the app asks GitHub whether a newer one is out. It sends nothing about you or your videos and never installs anything on its own.
 
 ## Install
 

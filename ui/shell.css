@@ -2,6 +2,7 @@
 #titlebar { display: flex; align-items: center; font-size: 12px; }
 #titlebar > img { width: 16px; height: 16px; margin: 0 10px 0 14px; }
 #titlebar > img, #titlebar > .name, #gpu > * { pointer-events: none; } /* the bar itself takes the drag */
+#titlebar > .update { height: 26px; margin-left: 10px; padding: 0 10px; }
 #gpu { margin-left: auto; margin-right: 12px; height: 100%; display: flex; align-items: center; gap: 14px; color: var(--muted); white-space: nowrap; }
 #gpu .mono { display: inline-block; font-size: 12px; text-align: right; color: var(--text); }
 .caption { display: flex; align-self: stretch; }
