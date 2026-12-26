@@ -1,5 +1,5 @@
 /* The window's frame: title bar with the GPU readout, the empty workspace and the drop overlay. */
-import { $, appWindow, el, engine, icon, on, state } from "./core.js";
+import { $, appWindow, el, engine, icon, invoke, on, say, state } from "./core.js";
 import { flight } from "./setup.js";
 
 const TYPES = "mp4, mov, mkv, webm, avi, m4v";
@@ -37,6 +37,15 @@ export function init({ pick }) {
   on("clips", empty); empty();
 
   $("drop").append(el("div", {}, el("h1", {}, "Drop to add"), el("p", { className: "muted" }, TYPES)));
+}
+
+/* A newer release is only announced, next to the name. The button opens the download page. */
+export async function update() {
+  const version = await invoke("newer_version");
+  if (!version) return;
+  const text = `Version ${version} is available`;
+  $("titlebar").querySelector(".name").after(el("button", { className: "update", onclick: () => invoke("releases") }, text));
+  say(text);
 }
 
 export async function system() {

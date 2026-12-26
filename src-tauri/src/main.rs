@@ -2,6 +2,7 @@
 
 mod engine;
 mod setup;
+mod update;
 
 use engine::Engine;
 use serde_json::{json, Value};
@@ -66,6 +67,11 @@ fn licence(app: AppHandle) -> Result<(), String> {
     app.opener().open_url("https://pypi.org/project/nvidia-vfx/", None::<&str>).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn releases(app: AppHandle) -> Result<(), String> {
+    app.opener().open_url("https://github.com/polednik-xyz/moreframes/releases/latest", None::<&str>).map_err(|e| e.to_string())
+}
+
 fn is_video(path: &Path) -> bool {
     let ending = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
     VIDEO.contains(&ending.as_str()) && path.is_file()
@@ -81,7 +87,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Engine::default())
-        .invoke_handler(tauri::generate_handler![hello, install, cancel_install, call, pick, play, reveal, licence])
+        .invoke_handler(tauri::generate_handler![hello, install, cancel_install, call, pick, play, reveal, licence, update::newer_version, releases])
         .setup(|app| {
             if has_glass() {
                 let window = app.get_webview_window("main").unwrap();

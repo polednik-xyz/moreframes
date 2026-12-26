@@ -39,4 +39,4 @@ listen("tauri://drag-leave", () => $("drop").hidden = true);
 listen("tauri://drag-drop", e => { $("drop").hidden = true; if (!$("work").hidden) add(e.payload.paths); });
 if (hello.ready) work(hello.files);
 else { $("setup").hidden = false; setup.init(hello, () => work(hello.files)); }
-appWindow.show();
+appWindow.show().then(shell.update);
