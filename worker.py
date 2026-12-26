@@ -66,7 +66,8 @@ class Worker:
             if key != self._enhancer_for:
                 self._forget()
                 self._enhancer, self._enhancer_for = engine.Enhancer(info, plan), key
-            return [data_url(p) for p in engine.compare(info, self._enhancer, at, width, height, center)]
+            pictures, spot = engine.compare(info, self._enhancer, at, width, height, center)
+            return {"pictures": [data_url(p) for p in pictures], "spot": spot}
 
     def _forget(self):
         if self._enhancer:

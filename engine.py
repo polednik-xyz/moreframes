@@ -28,7 +28,7 @@ MATRICES = {"bt709": HD, "smpte170m": SD, "bt470bg": SD, "bt2020nc": UHD}
 MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac"}
 SNAP = 0.02  # closer than this to a real frame: use the real frame
 CODECS = ("av1", "h264")
-CLEAN = (None, "DENOISE_LOW", "DENOISE_MEDIUM", "DENOISE_ULTRA")  # off, light, medium, strong
+CLEAN = (0, 0.35, 0.65, 1.0)  # how strongly noise is removed: off, light, medium, strong
 SIZES = {1080: "1080p", 1440: "1440p", 2160: "4K"}  # by the short side, so upright videos work too
 # bytes from ffmpeg, the model's input, and its brightness at a short side of 90 and 720 pixels
 Frame = namedtuple("Frame", "raw rgb thumb detail")
@@ -257,12 +257,12 @@ class Enhancer:
     def __init__(self, info, plan):
         from nvvfx import ImageEncoding, QualityLevel, VideoSuperRes
         self.source, self.target, self.effects = Colors(info), Colors(plan["picture"]), []
-        steps = [(CLEAN[plan["clean"]], self.source)] if plan["clean"] else []
+        steps = [("DENOISE_ULTRA", CLEAN[plan["clean"]], self.source)] if plan["clean"] else []
         if plan["size"]:  # the high-bitrate model leaves grain alone, the usual one also removes compression blocks
-            steps.append(("ULTRA" if plan["clean"] else "HIGHBITRATE_ULTRA", self.target))
+            steps.append(("ULTRA" if plan["clean"] else "HIGHBITRATE_ULTRA", 1.0, self.target))
         try:
-            for quality, size in steps:
-                fx = VideoSuperRes(quality=QualityLevel[quality], image_encoding=ImageEncoding.RGB10A2)
+            for quality, strength, size in steps:
+                fx = VideoSuperRes(quality=QualityLevel[quality], strength=strength, image_encoding=ImageEncoding.RGB10A2)
                 self.effects.append(fx)
                 fx.output_width, fx.output_height = size.w, size.h
                 fx.load()
@@ -311,7 +311,10 @@ def png(packed, width, height, center=None):
 
 
 def compare(info, enhancer, at, width, height, center=None):
-    """The same frame before and after the enhancer, as two PNGs. See `png` for the size and `center`."""
+    """The same frame before and after the enhancer, as two PNGs, and the spot where they differ most.
+
+    See `png` for the size and `center`. The spot is [x, y] from 0 to 1, ready to be a `center`.
+    """
     import torch
     import torch.nn.functional as F
     r = subprocess.run([*decode_command(info, "-ss", f"{at:.3f}")[:-1], "-frames:v", "1", "-"], capture_output=True,
@@ -323,7 +326,15 @@ def compare(info, enhancer, at, width, height, center=None):
     x = torch.stack([(x >> s) & 1023 for s in (0, 10, 20)])[None].float()
     x = F.interpolate(x, after.shape, mode="bicubic").clamp(0, 1023).round().long()[0]
     before = (x[0] | x[1] << 10 | x[2] << 20 | 3 << 30).to(torch.uint32)
-    return [png(p, width, height, center) for p in (before, after)]
+    y = torch.stack([(after.long() >> s) & 1023 for s in (0, 10, 20)])
+    # Averaged over blocks, so that a single bright edge does not win over an area of noise.
+    h, w = after.shape
+    side = min(256, h, w)
+    step = max(1, side // 4)
+    blocks = F.avg_pool2d((y - x).abs().float().mean(0)[None, None], side, step)[0, 0]
+    top, left = divmod(blocks.argmax().item(), blocks.shape[1])
+    spot = [(left * step + side / 2) / w, (top * step + side / 2) / h]
+    return [png(p, width, height, center) for p in (before, after)], spot
 
 
 def is_empty(thumb):

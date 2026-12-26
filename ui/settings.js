@@ -68,7 +68,7 @@ export function init() {
     clean.update(["Off", "Light", "Medium", "Strong"].map((label, value) => ({ value, label, disabled: !!clip?.hdr })), clip?.hdr ? 0 : s.clean);
     size.update([{ value: 0, label: "Original", disabled: !!clip?.hdr }, ...SIZES.map(([value, label]) => ({ value, label, disabled: !!clip && (clip.hdr || value <= short) }))], clip?.hdr || s.size <= short ? 0 : s.size);
     codec.update([{ value: "av1", label: "AV1" }, { value: "h264", label: "H.264" }], s.codec);
-    cleanNote.textContent = clip?.hdr ? "This clip is HDR. Clean-up and a larger size work only with SDR video." : "Removes noise and compression blocks.";
+    cleanNote.textContent = clip?.hdr ? "This clip is HDR. Clean-up and a larger size work only with SDR video." : "Removes noise and compression blocks. Easiest to judge at 100%.";
     format.textContent = NOTES[s.codec];
     const valid = !s.fps || (fps >= src + 1 && fps <= MAX);
     ticks.classList.toggle("off", !valid);

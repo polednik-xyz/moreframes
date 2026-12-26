@@ -6,9 +6,10 @@ const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
 const stage = $("stage"), before = layer("Before"), after = layer("After");
 const slider = el("input", { type: "range", min: 0, max: 100, step: 1, value: 50, className: "slider", aria: { label: "Divider between before and after" } });
 const knob = el("div", { className: "divider" }, el("div", { className: "knob" }, icon("arrows")));
-const note = el("p", { className: "note" }), zoomer = choice("Preview size", "zoom", v => zoomTo(v ? [.5, .5] : null));
+const note = el("p", { className: "note" }), zoomer = choice("Preview size", "zoom", v => choose(v ? [.5, .5] : null));
 let split = .5, box = {}, swept = false;
 let zoom = null;    // null = the whole picture, [x, y] = real output pixels around this point
+let stay = false;   // the user chose "Fit", so the preview does not zoom in by itself
 let paired = null;  // the look() of the comparison on screen, null for a plain frame
 let whole = null;   // the last comparison of a whole picture, to return to it without waiting
 let lively = false, shot = 0; // frames of the running conversion are on screen
@@ -68,9 +69,9 @@ function divide(to = split) {
   stage.style.setProperty("--split", `${box.x + box.w * split}px`);
   slider.value = Math.round(split * 100); slider.setAttribute("aria-valuetext", `${slider.value}% before, ${100 - slider.value}% after`);
 }
-function pair(is) {
+function pair(is, closer) {
   paired = is; stage.classList.toggle("paired", !!is); slider.disabled = !is;
-  if (is && !swept) {
+  if (is && !swept && !closer) { // before a zoom the sweep waits, so that it is seen on the real pixels
     swept = true;
     if (!calm.matches) stage.animate([{ "--split": `${box.x + box.w}px` }, { "--split": `${box.x + box.w * split}px` }], { duration: 800, delay: 150, fill: "backwards", easing: ease });
   }
@@ -95,13 +96,16 @@ const compare = lane(async () => {
   const now = look(clip), late = () => clip !== state.current || at !== zoom || !comparing(clip) || now !== look(clip);
   try {
     // the frame rate doesn't matter here, so a wrong one must not stop the comparison
-    const urls = await engine("compare", clip.path, { ...wanted(clip), fps: 0 }, moment(clip), ...pixels(), at);
+    const { pictures: urls, spot } = await engine("compare", clip.path, { ...wanted(clip), fps: 0 }, moment(clip), ...pixels(), at);
     const imgs = await Promise.all(urls.map(url => picture(url, at)));
     if (late()) return;
     if (!at) whole = { look: now, urls };
     busy(false); tell("");
     [before, after].forEach((where, i) => lay(where, imgs[i], !!paired || i));
-    pair(now);
+    // a shrunk picture hides what changed, so go to the real pixels where it changed most
+    const closer = !at && !stay && stage.classList.contains("magnifies");
+    pair(now, closer);
+    if (closer) zoomTo(spot);
   } catch (e) { if (!late()) { if (!at) pair(null); failed(e); } }
 });
 function ask(delay) {
@@ -118,6 +122,7 @@ function magnified([x, y]) {
   return `translate(${dx}px, ${dy}px) scale(${1 / fit})`;
 }
 const glide = (img, from, to) => img.animate([{ transform: from }, { transform: to }], { duration: calm.matches ? 0 : 250, easing: ease, fill: "forwards" });
+const choose = point => { stay = !point; zoomTo(point); };
 async function zoomTo(point) {
   const clip = state.current, from = zoom;
   zoom = point; layout();
@@ -211,7 +216,7 @@ export function init() {
   for (const where of [before, after]) where.onclick = e => {
     if (!stage.classList.contains("magnifies")) return;
     const at = stage.getBoundingClientRect(), x = (e.clientX - at.left - stage.clientLeft - box.x) / box.w, y = (e.clientY - at.top - stage.clientTop - box.y) / box.h;
-    if (zoom) zoomTo(null); else if (x >= 0 && x <= 1 && y >= 0 && y <= 1) zoomTo([x, y]);
+    if (zoom) choose(null); else if (x >= 0 && x <= 1 && y >= 0 && y <= 1) choose([x, y]);
   };
   new ResizeObserver(() => { layout(); if (state.current && !lively) { if (!comparing(state.current)) frames(); whole = null; ask(300); } }).observe(stage);
 
@@ -219,6 +224,7 @@ export function init() {
   on("at", () => { if (lively) return; frames(); ask(250); });
   on("settings", () => {
     const clip = state.current;
+    if (!state.settings.clean && !state.settings.size) stay = false;
     if (!clip || lively || look0 === (look0 = effect(clip))) return;
     const zoomed = zoom; layout();
     if (zoomed && !zoom) frames();
