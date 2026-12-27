@@ -64,12 +64,16 @@ fn reveal(app: AppHandle, path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn licence(app: AppHandle) -> Result<(), String> {
-    app.opener().open_url("https://pypi.org/project/nvidia-vfx/", None::<&str>).map_err(|e| e.to_string())
+    open_page(&app, "https://pypi.org/project/nvidia-vfx/")
 }
 
 #[tauri::command]
 fn releases(app: AppHandle) -> Result<(), String> {
-    app.opener().open_url("https://github.com/polednik-xyz/moreframes/releases/latest", None::<&str>).map_err(|e| e.to_string())
+    open_page(&app, "https://github.com/polednik-xyz/moreframes/releases/latest")
+}
+
+fn open_page(app: &AppHandle, url: &str) -> Result<(), String> {
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
 fn is_video(path: &Path) -> bool {

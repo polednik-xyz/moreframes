@@ -42,13 +42,16 @@ class Cancelled(Exception):
     pass
 
 
+def run(*command, **options):
+    """Runs a program without a console window and returns what it printed."""
+    return subprocess.run(command, capture_output=True, creationflags=NO_WINDOW, **options).stdout
+
+
 def probe(path):
-    r = subprocess.run([FFPROBE, "-v", "error", *ONLY, "-show_streams", "-show_format", "-of", "json", str(path)],
-                       capture_output=True, creationflags=NO_WINDOW)
-    data = json.loads(r.stdout or b"{}")
-    streams = data.get("streams", [])
+    data = json.loads(run(FFPROBE, "-v", "error", *ONLY, "-show_streams", "-show_format", "-of", "json", str(path)) or b"{}")
+    streams, fmt = data.get("streams", []), data.get("format", {})
     v = next((s for s in streams if s["codec_type"] == "video" and not s["disposition"].get("attached_pic")), None)
-    duration = float((v or {}).get("duration") or data.get("format", {}).get("duration") or 0)
+    duration = float((v or {}).get("duration") or fmt.get("duration") or 0)
     if not v or not duration or v.get("avg_frame_rate", "0/0").startswith("0"):
         raise Failed("This file is not a video I can read.")
 
@@ -62,10 +65,8 @@ def probe(path):
     turn = next((d["rotation"] for d in v.get("side_data_list", []) if "rotation" in d), 0)
     if abs(round(turn)) % 180 == 90:  # ffmpeg turns phone clips upright while decoding
         w, h, sar = h, w, "/".join(reversed(sar.split("/")))
-    fmt = data.get("format", {})
     return {
-        "codec": v.get("codec_name", "?"), "pix_fmt": v.get("pix_fmt", "?"), "size": int(fmt.get("size", 0)),
-        "bit_rate": int(v.get("bit_rate") or fmt.get("bit_rate") or 0),
+        "codec": v.get("codec_name", "?"), "size": int(fmt.get("size", 0)),
         "path": str(path), "width": w // 2 * 2, "height": h // 2 * 2, "fps": fps, "duration": duration,
         "sar": None if sar in ("1/1", "0/1", "1/0", "N/A") else sar,
         "ten_bit": "10" in v.get("pix_fmt", "") or "12" in v.get("pix_fmt", ""),
@@ -80,10 +81,9 @@ def probe(path):
 
 def poster(info, at, width, height):
     """One JPEG frame of the clip, shrunk to fit into width x height."""
-    r = subprocess.run([FFMPEG, "-v", "error", "-ss", f"{at:.3f}", *ONLY, "-i", info["path"], "-frames:v", "1", "-vf",
-                        f"scale='min({int(width)},iw)':'min({int(height)},ih)':force_original_aspect_ratio=decrease",
-                        "-f", "mjpeg", "-q:v", "3", "-"], capture_output=True, creationflags=NO_WINDOW)
-    return r.stdout
+    return run(FFMPEG, "-v", "error", "-ss", f"{at:.3f}", *ONLY, "-i", info["path"], "-frames:v", "1", "-vf",
+               f"scale='min({int(width)},iw)':'min({int(height)},ih)':force_original_aspect_ratio=decrease",
+               "-f", "mjpeg", "-q:v", "3", "-")
 
 
 def target_rate(src, wanted):
@@ -113,11 +113,9 @@ def make_plan(info, wanted):
     short = min(info["width"], info["height"])
     if p["size"] <= short:
         p["size"] = 0
-    grow = p["size"] / short if p["size"] else 1
-    out = p["picture"] = {**info, "duration": p["end"] - p["start"],
-                          "width": info["width"], "height": info["height"]}
+    out = p["picture"] = {**info, "duration": p["end"] - p["start"]}
     if p["size"]:  # steps of 8, so that 854x480 becomes 1920x1080 and not 1922x1080
-        out["width"], out["height"] = (round(info[k] * grow / 8) * 8 for k in ("width", "height"))
+        out["width"], out["height"] = (round(info[k] * (p["size"] / short) / 8) * 8 for k in ("width", "height"))
     if max(out["width"], out["height"]) > 8192:
         raise Failed("The result would be wider than 8192 pixels, which the graphics card cannot encode.")
     if p["size"] and "color_space" not in info["tags"]:
@@ -164,7 +162,7 @@ def decode_command(info, *cut):
             "-vf", f"{vf},format={pixel_format(info)}", "-f", "rawvideo", "-"]
 
 
-def encode_command(info, rate, out, codec="av1", *cut):
+def encode_command(info, rate, out, codec, *cut):
     w, h = info["width"], info["height"]
     video = {"av1": ["-c:v", "av1_nvenc", "-cq", "30"], "h264": ["-c:v", "h264_nvenc", "-cq", "23"],
              "hevc": ["-c:v", "hevc_nvenc", "-tag:v", "hvc1", "-cq", "23"]}[output_codec(info, rate, codec)]
@@ -182,6 +180,18 @@ def encode_command(info, rate, out, codec="av1", *cut):
             "-movflags", "+faststart", "-f", "mp4", str(out)]
 
 
+def pack(rgb):
+    """Red, green and blue (0-1023) as the packed 10-bit pixels the model takes."""
+    import torch
+    r, g, b = rgb
+    return (r | g << 10 | b << 20 | 3 << 30).to(torch.uint32)
+
+
+def unpack(packed):
+    import torch
+    return torch.stack([(packed.long() >> s) & 1023 for s in (0, 10, 20)])
+
+
 class Colors:
     """Converts raw YUV 4:2:0 frames to the packed 10-bit RGB the model takes, and back, on the GPU.
 
@@ -195,6 +205,16 @@ class Colors:
         self.dtype, self.unit = ("uint16", 4) if info["ten_bit"] else ("uint8", 1)
         self.size = self.w * self.h * 3 // 2 * (2 if info["ten_bit"] else 1)
 
+    def load(self, raw, count=-1):
+        """Raw bytes as numbers on the GPU, all of them or the first `count`."""
+        import numpy as np
+        import torch
+        return torch.from_numpy(np.frombuffer(raw, self.dtype, count).astype(self.dtype)).cuda().float()
+
+    def dump(self, x):
+        import torch
+        return x.round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
+
     def frame(self, raw):
         return Frame(raw, self.to_rgb(raw), *self.brightness(raw))
 
@@ -203,48 +223,41 @@ class Colors:
 
         Levels outside 16-235 look the same as the limit, so an empty frame has to come out as one flat level.
         """
-        import numpy as np
-        import torch
         import torch.nn.functional as F
-        y = torch.from_numpy(np.frombuffer(raw, self.dtype, self.w * self.h).astype(self.dtype)).cuda().float()
-        y = (y.view(1, 1, self.h, self.w) / self.unit).clamp(16, 235)
+        y = (self.load(raw, self.w * self.h).view(1, 1, self.h, self.w) / self.unit).clamp(16, 235)
         scales = (side / min(self.w, self.h) for side in (90, min(720, self.w, self.h)))
         return [F.interpolate(y, (max(1, round(self.h * s)), max(1, round(self.w * s))), mode="area") for s in scales]
 
     def to_rgb(self, raw):
-        import numpy as np
         import torch
         import torch.nn.functional as F
         w, h, n = self.w, self.h, self.w * self.h
-        x = torch.from_numpy(np.frombuffer(raw, self.dtype).astype(self.dtype)).cuda().float() / self.unit
+        x = self.load(raw) / self.unit
         y = (x[:n].view(h, w) - 16) / 219
         c = (x[n:].view(1, 2, h // 2, w // 2) - 128) / 224
         cb, cr = F.interpolate(c, scale_factor=2, mode="bilinear")[0]
         r, b = y + 2 * (1 - self.kr) * cr, y + 2 * (1 - self.kb) * cb
         g = (y - self.kr * r - self.kb * b) / (1 - self.kr - self.kb)
-        r, g, b = (torch.stack((r, g, b)).clamp(0, 1) * 1023).round().long()
-        return (r | g << 10 | b << 20 | 3 << 30).to(torch.uint32).contiguous()
+        return pack((torch.stack((r, g, b)).clamp(0, 1) * 1023).round().long())
 
     def to_yuv(self, packed):
         import torch
         import torch.nn.functional as F
-        x = packed.long()
-        r, g, b = (((x >> s) & 1023).float() / 1023 for s in (0, 10, 20))
+        r, g, b = unpack(packed).float() / 1023
         y = self.kr * r + (1 - self.kr - self.kb) * g + self.kb * b
         c = F.avg_pool2d(torch.stack(((b - y) / (2 - 2 * self.kb), (r - y) / (2 - 2 * self.kr)))[None], 2)
         flat = torch.cat(((y * 219 + 16).flatten(), (c * 224 + 128).flatten()))
-        return (flat * self.unit).round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
+        return self.dump(flat * self.unit)
 
     def keep(self, original, generated, *masks):
         """The generated frame with the original pixels where any of the masks is 1."""
-        import numpy as np
         import torch
         import torch.nn.functional as F
-        a, b = (torch.from_numpy(np.frombuffer(x, self.dtype).astype(self.dtype)).cuda().float() for x in (original, generated))
+        a, b = self.load(original), self.load(generated)
         y, c = (torch.stack([F.interpolate(m, size, mode="bilinear").flatten() for m in masks]).amax(0)
                 for size in ((self.h, self.w), (self.h // 2, self.w // 2)))
         m = torch.cat((y, c, c))
-        return (a * m + b * (1 - m)).round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
+        return self.dump(a * m + b * (1 - m))
 
 
 class Enhancer:
@@ -291,7 +304,7 @@ def png(packed, width, height, center=None):
     import zlib
     import torch
     import torch.nn.functional as F
-    x = torch.stack([(packed.long() >> s) & 1023 for s in (0, 10, 20)])[None].float()
+    x = unpack(packed)[None].float()
     h, w = x.shape[-2:]
     if center:
         cw, ch = min(width, w), min(height, h)
@@ -310,243 +323,26 @@ def png(packed, width, height, center=None):
             + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
 
 
-def compare(info, enhancer, at, width, height, center=None):
+def compare(info, enhancer, at, width, height, center):
     """The same frame before and after the enhancer, as two PNGs, and the spot where they differ most.
 
     See `png` for the size and `center`. The spot is [x, y] from 0 to 1, ready to be a `center`.
     """
-    import torch
     import torch.nn.functional as F
-    r = subprocess.run([*decode_command(info, "-ss", f"{at:.3f}")[:-1], "-frames:v", "1", "-"], capture_output=True,
-                       creationflags=NO_WINDOW)
-    if len(r.stdout) != enhancer.source.size:
+    raw = run(*decode_command(info, "-ss", f"{at:.3f}")[:-1], "-frames:v", "1", "-")
+    if len(raw) != enhancer.source.size:
         raise Failed("This frame could not be read.")
-    after = enhancer.rgb(r.stdout)
-    x = enhancer.source.to_rgb(r.stdout).long()
-    x = torch.stack([(x >> s) & 1023 for s in (0, 10, 20)])[None].float()
+    after = enhancer.rgb(raw)
+    x = unpack(enhancer.source.to_rgb(raw))[None].float()
     x = F.interpolate(x, after.shape, mode="bicubic").clamp(0, 1023).round().long()[0]
-    before = (x[0] | x[1] << 10 | x[2] << 20 | 3 << 30).to(torch.uint32)
-    y = torch.stack([(after.long() >> s) & 1023 for s in (0, 10, 20)])
     # Averaged over blocks, so that a single bright edge does not win over an area of noise.
     h, w = after.shape
     side = min(256, h, w)
     step = max(1, side // 4)
-    blocks = F.avg_pool2d((y - x).abs().float().mean(0)[None, None], side, step)[0, 0]
+    blocks = F.avg_pool2d((unpack(after) - x).abs().float().mean(0)[None, None], side, step)[0, 0]
     top, left = divmod(blocks.argmax().item(), blocks.shape[1])
     spot = [(left * step + side / 2) / w, (top * step + side / 2) / h]
-    return [png(p, width, height, center) for p in (before, after)], spot
-
-
-def is_empty(thumb):
-    """True for a frame of one flat level, such as black. There is no motion to generate from it."""
-    return (thumb.max() - thumb.min()).item() < 12
-
-
-def camera_shift(a, b):
-    """How far the whole picture moved between two thumbs, in pixels (down, right)."""
-    import torch
-    h, w = a.shape[-2:]
-    spectrum = torch.fft.rfft2(b - b.mean()) * torch.fft.rfft2(a - a.mean()).conj()
-    peak = torch.fft.irfft2(spectrum / (spectrum.abs() + 1e-6), (h, w)).flatten().argmax().item()
-    dy, dx = divmod(peak, w)
-    return (dy - h if dy > h // 2 else dy), (dx - w if dx > w // 2 else dx)
-
-
-def is_flash(a, b):
-    """True when the picture jumps between dark and light in a way that movement cannot explain.
-
-    The model turns a blinking title or a strobe into a half-visible smear, and its own cut detection
-    misses many of them. A pixel counts as jumping when it is brighter or darker than everything near
-    the same place in the other frame. A fast pan would look the same, so a hit is checked once more
-    with the frames lined up. Takes two `Frame.thumb` pictures.
-    """
-    if not jumps(a, b):
-        return False
-    h, w = a.shape[-2:]
-    dy, dx = camera_shift(a, b)
-    if not (dy or dx) or abs(dy) > h * 0.4 or abs(dx) > w * 0.4:
-        return True
-    return jumps(a[..., max(0, -dy):h - max(0, dy), max(0, -dx):w - max(0, dx)],
-                 b[..., max(0, dy):h - max(0, -dy), max(0, dx):w - max(0, -dx)])
-
-
-def is_fade(before, a, b, after):
-    """True when a and b are two steps of a fade, such as a transition to white.
-
-    The whole picture gets lighter or darker, the step next to it goes the same way, and what is in the picture
-    stays. At a cut some areas get lighter while others get darker.
-    """
-    way = (b - a).mean().item()
-
-    def step(x, y):
-        """How far the brightness goes the same way from x to y, or 0 when this is not a step of a fade."""
-        d, dx, dy = y - x, x - x.mean(), y - y.mean()
-        alike = (dx * dy).mean() / ((dx ** 2).mean() * (dy ** 2).mean()).sqrt().clamp(min=1e-3)
-        against = ((d if way < 0 else -d) > 8).float().mean()
-        return d.mean().item() * (1 if way > 0 else -1) if alike > 0.4 and against < 0.05 else 0
-
-    return step(a, b) > 5 and max(step(before, a), step(b, after)) > 0.3 * abs(way)
-
-
-def is_movement(before, a, b, after):
-    """True when the jump between a and b is something that moves fast: a waving hand, a whip pan.
-
-    The picture keeps changing about as much before or after, and what is in one frame can be found somewhere near
-    in the other. A title that switches on is nowhere in the frame before.
-    """
-    import torch
-    import torch.nn.functional as F
-
-    def differ(x, y):
-        return (x - y).abs().mean().item()
-
-    def missing(x, y, reach=24):
-        """The share of y that looks like nothing within `reach` pixels in x."""
-        h, w = y.shape[-2:]
-        x, best = F.pad(x, (reach,) * 4, mode="replicate"), torch.full_like(y, 255)
-        for top in range(2 * reach + 1):
-            shifted = x[0, 0, top:top + h].unfold(-1, w, 1).permute(1, 0, 2)[:, None]
-            off = F.avg_pool2d((shifted - y).abs(), 9, 1, 4, count_include_pad=False)
-            best = torch.minimum(best, off.amin(0, keepdim=True))
-        return (best > 30).float().mean().item()
-
-    change = differ(a, b)
-    return (max(differ(before, a), differ(b, after)) > 0.6 * change
-            and max(missing(a, b), missing(b, a)) < 0.02)
-
-
-def title_switches(a, b):
-    """True when a white letter goes on or off next to others that stay, whatever moves behind them.
-
-    Letters that stay keep their outline in place. The edge of a bright sky does not when the camera moves.
-    Takes two `Frame.detail` pictures.
-    """
-    import torch
-    import torch.nn.functional as F
-
-    def edge(x):
-        return -F.max_pool2d(-x, 5, 1, 2) < 190
-
-    change, low, high = (a - b).abs(), torch.minimum(a, b), torch.maximum(a, b)
-    outline = ((change < 10) & (low > 220) & edge(a) & edge(b)).float()
-    switch = (change > 90) & (high > 220) & (F.max_pool2d(outline, 41, 1, 20) > 0)
-    return switch.float().mean().item() > 0.0006
-
-
-def goes_back(before, a, b, after):
-    """True when the picture looks the same again right before or after, as with a strobe."""
-    return bool(min((a - after).abs().mean(), (before - b).abs().mean()) < 0.7 * (a - b).abs().mean())
-
-
-def jump_maps(a, b):
-    """How much brighter or darker each pixel is than everything near it in the other thumb, both ways."""
-    import torch
-    import torch.nn.functional as F
-    near = {"kernel_size": 11, "stride": 1, "padding": 5}
-
-    def jump(x, y):
-        return torch.maximum(y - F.max_pool2d(x, **near), -F.max_pool2d(-x, **near) - y)
-
-    return jump(a, b), jump(b, a)
-
-
-def jumps(a, b):
-    both = jump_maps(a, b)
-    if is_empty(a) or is_empty(b):  # any title stands out against nothing, even a dark one
-        return max((j > 12).float().mean().item() for j in both) > 0.01
-    hard = max((j > 90).float().mean().item() for j in both)  # a small area, strongly: a title
-    soft = max((j > 30).float().mean().item() for j in both)  # a large area, less strongly: a strobe
-    return hard > 0.008 or soft > 0.1
-
-
-def flash_mask(a, b):
-    """The area that jumps between two thumbs, grown so that whole words are inside, and how much the rest differs."""
-    import torch
-    import torch.nn.functional as F
-    close = {"kernel_size": (9, 31), "stride": 1}
-    # One word replacing another puts white letters next to white letters, which does not count as a jump.
-    swap = ((a - b).abs() > 90) & (torch.maximum(a, b) > 220)
-    m = F.max_pool2d(((torch.maximum(*jump_maps(a, b)) > 20) | swap).float(), padding=(4, 15), **close)
-    m = -F.max_pool2d(-F.pad(m, (15, 15, 4, 4), value=1.0), **close)
-    m = F.max_pool2d(m, 7, 1, 3)
-    rest = ((a - b).abs() * (1 - m)).sum() / (1 - m).sum().clamp(min=1)
-    return F.avg_pool2d(m, 5, 1, 2), rest.item()
-
-
-def calm_only(mask, changed):
-    """The spots of `mask` that switch on their own, while the picture right around them stays the same.
-
-    A video that shows every picture twice stands still before and after each change, so there everything that
-    moves looks like a switch. A letter changes alone, an arm changes together with what is next to it.
-    """
-    import torch
-    import torch.nn.functional as F
-    # Number the spots on a grid of 4 pixels: every cell takes the highest number among its neighbours.
-    spots = F.max_pool2d(mask, 4)
-    number = (torch.arange(spots.numel(), device=mask.device).reshape(spots.shape) + 1) * spots
-    while True:
-        spread = F.max_pool2d(number, 3, 1, 1) * spots
-        if torch.equal(spread, number):
-            break
-        number = spread
-    around = (F.max_pool2d(number, 9, 1, 4) * (1 - spots)).long().flatten()
-    share = F.avg_pool2d(changed.float(), 4).flatten()
-    total = torch.bincount(around, share, spots.numel() + 1) / torch.bincount(around, minlength=spots.numel() + 1)
-    calm = (total < 0.1)[number.long()] * spots
-    return F.interpolate(calm, mask.shape[-2:])
-
-
-def switch_mask(before, a, b, after):
-    """The area that switches between a and b instead of moving, or None: a typed letter, a word replaced by another.
-
-    These are too small for `is_flash` or sit next to letters that are just as bright. What gives them away is
-    that the same spot stands still on both sides of the change, or blinks back. Something that moves keeps
-    changing. Takes four `Frame.detail` pictures.
-    """
-    import torch
-    import torch.nn.functional as F
-    bright = (((a - b).abs() > 77) & (torch.maximum(a, b) > 188)).float()
-    if not bright.any():
-        return None
-
-    def differ(x, y):
-        """In windows of 16 pixels, 4 apart."""
-        return F.avg_pool2d((x - y) ** 2, 16, 4, 8).sqrt()
-
-    change = differ(a, b)
-    still = torch.minimum(torch.maximum(differ(before, a), differ(b, after)),
-                          torch.maximum(differ(before, b), differ(a, after)))
-    hit = (change > 25) & (still < 9) & (still < change / 4) & (F.avg_pool2d(bright, 16, 4, 8) > 0.15)
-    if not hit.any():
-        return None
-    # Everything those windows cover, in cells of 4 pixels.
-    mask = F.max_pool2d(F.pad(hit.float(), (1, 2, 1, 2)), 4, 1)[..., :-1, :-1]
-    mask = F.interpolate(mask, a.shape[-2:])
-    # A window that also holds the letter typed just before does not stand still, so add what is left of this one,
-    # and whatever stays the same around it, because the model smears that too.
-    stays = (a - b).abs() < 10
-    mask = calm_only(mask, (a - b).abs() > 20)
-    nearby = F.max_pool2d(mask, 41, 1, 20)
-    return torch.maximum(mask, F.max_pool2d((bright + stays) * nearby, 9, 1, 4))
-
-
-def flash_source(near, partner, across):
-    """What to generate from next to a flash, so that the picture keeps moving and only the flash switches.
-
-    `near` is the closest original frame, `partner` the frame beyond the flash and `across` the frame on the
-    other side of it. Returns the frame to pair with `near` and the area where `near` has to stay, or None
-    when nothing fits, as at a cut.
-    """
-    if is_empty(near.thumb):
-        return None
-    if partner and not is_flash(near.thumb, partner.thumb):
-        mask, _ = flash_mask(near.thumb, partner.thumb)
-        if mask.mean().item() < 0.35:
-            return partner, mask
-    if is_empty(across.thumb):
-        return None
-    mask, rest = flash_mask(near.thumb, across.thumb)
-    return (across, mask) if mask.mean().item() < 0.35 and rest < 3 else None
+    return [png(p, width, height, center) for p in (pack(x), after)], spot
 
 
 class Job:
@@ -580,7 +376,7 @@ class Job:
         """The newest finished frame as a small PNG."""
         return png(Colors(self.picture).to_rgb(self.last), width, height) if self.last else None
 
-    def status(self, seen=0):
+    def status(self, seen):
         """`seen` is how many log lines the caller already has."""
         progress = min(1, self.done_frames / self.total)
         eta = speed = None
@@ -620,6 +416,7 @@ class Job:
                 part.unlink(missing_ok=True)
 
     def _convert(self, part):
+        import flashes
         import torch
         from nvvfx import VideoFrameGeneration as VFG
 
@@ -663,14 +460,15 @@ class Job:
 
             def fill(before, a, b, after):
                 """Write everything from frame a up to frame b, the newest pair but one."""
-                flash, sources = is_flash(a.thumb, b.thumb), None
+                flash, sources = flashes.is_flash(a.thumb, b.thumb), None
                 around = [f.thumb for f in (before, a, b, after)] if before and after else None
-                back = bool(around) and goes_back(*around)
+                back = bool(around) and flashes.goes_back(*around)
                 if flash and around and not back:
-                    flash = not (is_fade(*around) or is_movement(*around) and not title_switches(a.detail, b.detail))
-                switch = switch_mask(before.detail, a.detail, b.detail, after.detail) if before and after else None
+                    flash = not (flashes.is_fade(*around)
+                                 or flashes.is_movement(*around) and not flashes.title_switches(a.detail, b.detail))
+                switch = flashes.switch_mask(before.detail, a.detail, b.detail, after.detail) if around else None
                 if flash:
-                    sources = flash_source(a, after, b), flash_source(b, before, a)
+                    sources = flashes.flash_source(a, after, b), flashes.flash_source(b, before, a)
                     at, held = float((n - 1) / src), sources == (None, None)
                     is_cut = held and around and not back
                     if not is_cut:

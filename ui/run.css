@@ -47,7 +47,7 @@
 #run > * { flex: none; }
 #run h2 { font-size: 16px; font-weight: 600; line-height: 1.4; }
 #run .now { display: flex; justify-content: space-between; align-items: baseline; margin: 20px 0 10px; font-variant-numeric: tabular-nums; }
-#run .percent { font: 600 26px/1.1 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+#run .percent { font: 600 26px/1.1 var(--display); }
 #run .ticks { height: 52px; }
 #run .ticks i { width: 2px; transform: scaleY(.16); }
 #run .ticks i.on { transform: scaleY(.5); }

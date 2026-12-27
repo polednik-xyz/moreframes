@@ -14,7 +14,7 @@
 .caption button:focus-visible { outline-offset: -4px; }
 .caption svg.icon { stroke-width: 1; }
 
-h1 { font: 600 24px/1.25 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+h1 { font: 600 24px/1.25 var(--display); }
 
 /* A ball in flight: originals in the text colour, the frames between them in amber */
 .flight { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 5px; }
@@ -39,7 +39,7 @@ h1 { font: 600 24px/1.25 "Segoe UI Variable Display", "Segoe UI", system-ui, san
 .setup .line i { display: block; height: 100%; background: var(--accent); transform-origin: left; transition: transform .2s linear, opacity .25s .2s; }
 .setup .got .line i { opacity: 0; }
 .setup .star { background: var(--layer); border: 1px solid var(--line); border-radius: var(--r); padding: 16px; margin-bottom: 8px; }
-.star h2 { font: 600 18px/24px "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+.star h2 { font: 600 18px/24px var(--display); }
 .star p, .star .flight { grid-column: 1 / -1; }
 .star p { margin: 4px 0 14px; }
 button.link { display: inline; height: auto; padding: 0; border: 0; background: none !important; line-height: inherit; text-decoration: underline; text-underline-offset: 3px; border-radius: 2px; }

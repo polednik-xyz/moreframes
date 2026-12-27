@@ -1,5 +1,5 @@
 /* Starts the app: the setup screen on first run, then the workspace. */
-import { $, appWindow, emit, engine, invoke, listen, show, state, toast } from "./core.js";
+import { $, appWindow, emit, engine, fileName, invoke, listen, show, state, toast } from "./core.js";
 import * as shell from "./shell.js";
 import * as setup from "./setup.js";
 import * as stage from "./stage.js";
@@ -11,7 +11,7 @@ export async function add(paths) {
   if (state.running) return toast("Wait until the conversion ends, or cancel it, then add more videos.");
   for (const path of paths) {
     if (state.clips.some(c => c.path === path)) continue;
-    const clip = { path, name: path.split(/[\\/]/).pop(), state: "loading", start: 0, end: 0, at: 0 };
+    const clip = { path, name: fileName(path), state: "loading", start: 0, end: 0, at: 0 };
     state.clips.push(clip); emit("clips");
     try {
       Object.assign(clip, await engine("open", path));

@@ -5,17 +5,17 @@ import { flight } from "./setup.js";
 const TYPES = "mp4, mov, mkv, webm, avi, m4v";
 const gpu = el("div", { id: "gpu", hidden: true });
 gpu.setAttribute("data-tauri-drag-region", "");
-/* [label, width in characters, text] from [load %, encoder %, VRAM used, VRAM total, temperature, power] */
+/* [label, width in characters, which values, their text] from [load %, encoder %, VRAM used, VRAM total, temperature, power] */
 const READOUT = [
-  ["GPU", 4, r => r[0] == null ? null : `${Math.round(r[0])}%`],
-  ["Encoder", 4, r => r[1] == null ? null : `${Math.round(r[1])}%`],
-  ["Memory", 10, r => r[2] == null || r[3] == null ? null : `${(r[2] / 1024).toFixed(1)}/${(r[3] / 1024).toFixed(0)} GB`],
-  ["", 5, r => r[4] == null ? null : `${Math.round(r[4])} °C`],
-  ["", 5, r => r[5] == null ? null : `${Math.round(r[5])} W`],
-].map(([label, width, text]) => {
+  ["GPU", 4, [0], load => `${Math.round(load)}%`],
+  ["Encoder", 4, [1], load => `${Math.round(load)}%`],
+  ["Memory", 10, [2, 3], (used, total) => `${(used / 1024).toFixed(1)}/${(total / 1024).toFixed(0)} GB`],
+  ["", 5, [4], degrees => `${Math.round(degrees)} °C`],
+  ["", 5, [5], watts => `${Math.round(watts)} W`],
+].map(([label, width, which, text]) => {
   const value = el("span", { className: "mono" }); value.style.width = `${width}ch`;
   gpu.append(el("span", {}, label, value));
-  return r => value.textContent = text(r) ?? "–";
+  return reading => { const values = which.map(i => reading[i]); value.textContent = values.includes(null) ? "–" : text(...values); };
 });
 
 export function init({ pick }) {
