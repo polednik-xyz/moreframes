@@ -2,15 +2,17 @@
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import subprocess
 import threading
 import time
-from collections import namedtuple
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque, namedtuple
 from fractions import Fraction
 from pathlib import Path
+
+import kernels
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HOME = Path(os.environ.get("MOREFRAMES_HOME") or Path.home() / ".moreframes")
@@ -31,8 +33,65 @@ SNAP = 0.02  # closer than this to a real frame: use the real frame
 CODECS = ("av1", "h264")
 CLEAN = (0, 0.35, 0.65, 1.0)  # how strongly noise is removed: off, light, medium, strong
 SIZES = {1080: "1080p", 1440: "1440p", 2160: "4K"}  # by the short side, so upright videos work too
-# bytes from ffmpeg, the model's input, and its brightness at a short side of 90 and 720 pixels
-Frame = namedtuple("Frame", "raw rgb thumb detail")
+# bytes/pinned buffer (or None when enhanced and copied lazily), GPU YUV, model input, brightness at 90 and 720
+Frame = namedtuple("Frame", "raw yuv rgb thumb detail")
+
+
+class _PinnedBuf:
+    """Reference-counted pinned host buffer shared safely across reader, GPU DMA, writer and snapshots."""
+
+    __slots__ = ("tensor", "view", "recycle_event", "_pool", "_refs", "_lock")
+
+    def __init__(self, tensor, pool):
+        self.tensor, self.view = tensor, memoryview(tensor.numpy()).cast("B")
+        self.recycle_event, self._pool, self._refs, self._lock = None, pool, 1, threading.Lock()
+
+    def retain(self):
+        with self._lock:
+            self._refs += 1
+        return self
+
+    def release(self):
+        with self._lock:
+            self._refs -= 1
+            done = self._refs == 0
+        if done and self._pool is not None:
+            self._pool.put(self.tensor, self.recycle_event)
+            self._pool = None
+
+
+class _PinnedPool:
+    """Reuses pinned host tensors so ffmpeg pipe I/O avoids per-frame allocations and blocking copies."""
+
+    def __init__(self, elems, torch_dtype, max_cached=16):
+        self._elems, self._dtype, self._max = elems, torch_dtype, max_cached
+        self._free, self._lock, self._closed = deque(), threading.Lock(), False
+
+    def acquire(self):
+        import torch
+        with self._lock:
+            item = self._free.popleft() if self._free else None
+        if item is not None:
+            tensor, ev = item
+            if ev is not None:
+                ev.synchronize()
+            return _PinnedBuf(tensor, self)
+        return _PinnedBuf(torch.empty(self._elems, dtype=self._dtype, pin_memory=True), self)
+
+    def put(self, tensor, ev):
+        drop = False
+        with self._lock:
+            if not self._closed and len(self._free) < self._max:
+                self._free.append((tensor, ev))
+            else:
+                drop = True
+        if drop and ev is not None:
+            ev.synchronize()  # never free pinned memory while async DMA still references it
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._free.clear()
 
 
 class Failed(Exception):
@@ -204,44 +263,95 @@ class Colors:
     def __init__(self, info):
         self.w, self.h = info["width"], info["height"]
         self.kr, self.kb = info["matrix"]
-        self.dtype, self.unit = ("uint16", 4) if info["ten_bit"] else ("uint8", 1)
-        self.size = self.w * self.h * 3 // 2 * (2 if info["ten_bit"] else 1)
+        self.ten_bit = bool(info["ten_bit"])
+        self.dtype, self.unit = ("uint16", 4) if self.ten_bit else ("uint8", 1)
+        self.elems = self.w * self.h * 3 // 2
+        self.size = self.elems * (2 if self.ten_bit else 1)
+
+    @property
+    def torch_dtype(self):
+        import torch
+        return getattr(torch, self.dtype)
+
+    def load_raw(self, raw):
+        """A raw frame on the GPU in native uint8/uint16 (async when `raw` is pinned)."""
+        import numpy as np
+        import torch
+        if isinstance(raw, _PinnedBuf):
+            return raw.tensor.to("cuda", non_blocking=True)
+        if isinstance(raw, torch.Tensor):
+            return raw.to("cuda", non_blocking=raw.is_pinned())
+        return torch.from_numpy(np.frombuffer(raw, self.dtype)).cuda()
 
     def load(self, raw):
         """A raw frame as numbers on the GPU. `raw` has to be writable, or torch complains."""
-        import numpy as np
-        import torch
-        return torch.from_numpy(np.frombuffer(raw, self.dtype)).cuda().float()
+        return self.load_raw(raw).float()
 
     def dump(self, x):
-        import torch
-        return memoryview(x.round().to(getattr(torch, self.dtype)).cpu().numpy()).cast("B")
+        out = x if x.dtype == self.torch_dtype else x.round().to(self.torch_dtype)
+        return memoryview(out.cpu().numpy()).cast("B")
 
     def frame(self, raw):
-        x = self.load(raw)
-        return Frame(raw, self.to_rgb(x), *self.brightness(x))
+        yuv = self.load_raw(raw)
+        return Frame(raw, yuv, self.to_rgb(yuv), *self.brightness(yuv))
 
     def brightness(self, x):
         """The frame's brightness (16-235), shrunk to a short side of 90 and of at most 720 pixels.
 
         Levels outside 16-235 look the same as the limit, so an empty frame has to come out as one flat level.
         """
+        import torch
         import torch.nn.functional as F
-        y = (x[:self.w * self.h].view(1, 1, self.h, self.w) / self.unit).clamp(16, 235)
-        scales = (side / min(self.w, self.h) for side in (90, min(720, self.w, self.h)))
-        return [F.interpolate(y, (max(1, round(self.h * s)), max(1, round(self.w * s))), mode="area") for s in scales]
+        y_raw = x[:self.w * self.h].view(1, 1, self.h, self.w)
+        if x.dtype == torch.uint8:
+            y = y_raw.clamp(16, 235).float()
+        else:
+            y = (y_raw.float() * (1.0 / self.unit) if self.unit != 1 else y_raw.float()).clamp_(16, 235)
+        short = min(self.w, self.h)
+        th, tw = max(1, round(self.h * 90 / short)), max(1, round(self.w * 90 / short))
+        ds = min(720, short) / short
+        dh, dw = max(1, round(self.h * ds)), max(1, round(self.w * ds))
+        detail = y if (dh == self.h and dw == self.w) else F.interpolate(y, (dh, dw), mode="area")
+        thumb = (F.avg_pool2d(detail, (dh // th, dw // tw))
+                 if (self.h % dh == 0 and self.w % dw == 0 and dh % th == 0 and dw % tw == 0)
+                 else F.interpolate(y, (th, tw), mode="area"))
+        return [thumb, detail]
 
     def to_rgb(self, x):
         import torch
         import torch.nn.functional as F
         w, h, n = self.w, self.h, self.w * self.h
-        x = x / self.unit
-        y = (x[:n].view(h, w) - 16) / 219
-        c = (x[n:].view(1, 2, h // 2, w // 2) - 128) / 224
+        k = kernels.get()
+        if k is not None and x.dtype == self.torch_dtype and x.is_contiguous():
+            out = torch.empty((h, w), dtype=torch.uint32, device=x.device)
+            k.to_rgb(x, out, w, h, 1 if self.ten_bit else 0, self.kr, self.kb)
+            return out
+        xf = x.float() / self.unit if self.unit != 1 else x.float()
+        y = (xf[:n].view(h, w) - 16) / 219
+        c = (xf[n:].view(1, 2, h // 2, w // 2) - 128) / 224
         cb, cr = F.interpolate(c, scale_factor=2, mode="bilinear")[0]
         r, b = y + 2 * (1 - self.kr) * cr, y + 2 * (1 - self.kb) * cb
         g = (y - self.kr * r - self.kb * b) / (1 - self.kr - self.kb)
         return pack((torch.stack((r, g, b)).clamp(0, 1) * 1023).round().int())
+
+    def to_yuv_raw(self, packed, orig=None, masks=(), out=None):
+        """Packed RGB10A2 to native uint8/uint16 YUV 4:2:0 on GPU, optionally keeping original pixels under `masks`."""
+        import torch
+        k = kernels.get()
+        if k is not None and len(masks) <= 2 and (orig is None or orig.dtype == self.torch_dtype):
+            if out is None:
+                out = torch.empty(self.elems, dtype=self.torch_dtype, device=packed.device)
+            k.to_yuv(packed, out, self.w, self.h, 1 if self.ten_bit else 0,
+                     self.kr, self.kb, orig=orig if masks else None, masks=masks)
+            return out
+        frame = self.to_yuv(packed.contiguous())
+        if masks:
+            frame = self.keep(orig, frame, *masks)
+        res = frame.round().clamp_(0, 1023 if self.ten_bit else 255).to(self.torch_dtype)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
 
     def to_yuv(self, packed):
         import torch
@@ -256,7 +366,7 @@ class Colors:
         """The generated frame with the original pixels where any of the masks is 1."""
         import torch
         import torch.nn.functional as F
-        a = self.load(original)
+        a = original.float() if isinstance(original, torch.Tensor) and original.is_cuda else self.load(original)
         y, c = (torch.stack([F.interpolate(m, size, mode="bilinear").flatten() for m in masks]).amax(0)
                 for size in ((self.h, self.w), (self.h // 2, self.w // 2)))
         m = torch.cat((y, c, c))
@@ -286,15 +396,20 @@ class Enhancer:
             self.close()
             raise Failed(f"The graphics card could not start the clean-up model. ({e})") from e
 
-    def rgb(self, raw):
+    def run_gpu(self, raw_gpu, copy_rgb=False):
         import torch
-        x = self.source.to_rgb(self.source.load(raw))
-        for fx in self.effects:
-            x = torch.from_dlpack(fx.run(x).image).contiguous()  # its rows are padded at some widths
-        return x
+        x = self.source.to_rgb(raw_gpu)
+        for i, fx in enumerate(self.effects):
+            x = torch.from_dlpack(fx.run(x, non_blocking=True).image)
+            if i < len(self.effects) - 1 and not x.is_contiguous():
+                x = x.contiguous()
+        return (x.clone() if x.is_contiguous() else x.contiguous()) if copy_rgb else x
+
+    def rgb(self, raw):
+        return self.run_gpu(self.source.load_raw(raw), copy_rgb=True)
 
     def __call__(self, raw):
-        return self.target.dump(self.target.to_yuv(self.rgb(raw)))
+        return self.target.dump(self.target.to_yuv_raw(self.run_gpu(self.source.load_raw(raw))))
 
     def close(self):
         for fx in self.effects:
@@ -335,8 +450,9 @@ def compare(info, enhancer, at, width, height, center):
     raw = bytearray(run(*decode_command(info, "-ss", f"{at:.3f}")[:-1], "-frames:v", "1", "-"))
     if len(raw) != enhancer.source.size:
         raise Failed("This frame could not be read.")
-    after = enhancer.rgb(raw)
-    x = unpack(enhancer.source.to_rgb(enhancer.source.load(raw)))[None].float()
+    raw_gpu = enhancer.source.load_raw(raw)
+    after = enhancer.run_gpu(raw_gpu, copy_rgb=True)
+    x = unpack(enhancer.source.to_rgb(raw_gpu))[None].float()
     x = F.interpolate(x, after.shape, mode="bicubic").clamp(0, 1023).round().int()[0]
     # Averaged over blocks, so that a single bright edge does not win over an area of noise.
     h, w = after.shape
@@ -346,6 +462,16 @@ def compare(info, enhancer, at, width, height, center):
     top, left = divmod(blocks.argmax().item(), blocks.shape[1])
     spot = [(left * step + side / 2) / w, (top * step + side / 2) / h]
     return [png(p, width, height, center) for p in (pack(x), after)], spot
+
+
+def _drain(q, on_item):
+    while True:
+        try:
+            item = q.get_nowait()
+        except queue.Empty:
+            return
+        if item is not None:
+            on_item(item)
 
 
 class Job:
@@ -358,7 +484,7 @@ class Job:
         self.generated, self.held, self.flashes, self.log, self.part = 0, 0, [], [], None
         self.picture, self.rate, self.last = self.plan["picture"], self.plan["rate"], None
         self.total = max(1, math.ceil(self.picture["duration"] * self.rate))
-        self._stop = threading.Event()
+        self._stop, self._last_lock = threading.Event(), threading.Lock()
         self.thread = threading.Thread(target=self._guarded, daemon=True)
 
     def start(self):
@@ -375,10 +501,27 @@ class Job:
         text = re.sub(home, lambda _: "%USERPROFILE%", text, flags=re.I)
         self.log.append(f"{time.strftime('%H:%M:%S')}  {text}")
 
+    def _set_last(self, buf):
+        buf.retain()
+        with self._last_lock:
+            old, self.last = self.last, buf
+        if isinstance(old, _PinnedBuf):
+            old.release()
+
     def snapshot(self, width, height):
         """The newest finished frame as a small PNG."""
-        colors, last = Colors(self.picture), self.last
-        return png(colors.to_rgb(colors.load(last)), width, height) if last else None
+        with self._last_lock:
+            last = self.last
+            if isinstance(last, _PinnedBuf):
+                last.retain()
+        if last is None:
+            return None
+        try:
+            colors = Colors(self.picture)
+            return png(colors.to_rgb(colors.load_raw(last)), width, height)
+        finally:
+            if isinstance(last, _PinnedBuf):
+                last.release()
 
     def status(self, seen):
         """`seen` is how many log lines the caller already has."""
@@ -446,94 +589,201 @@ class Job:
         self.note(f"model ready, {w}x{h}, {float(src):.3f} -> {float(self.rate):.3f} fps, {self.total} frames")
         for name, command in (("decode", decode), ("encode", encode)):
             self.note(f"{name}: {subprocess.list2cmdline(['ffmpeg', *command[1:]])}")
+
+        # Batch a few input frames at once to cut per-frame GPU syncs while keeping VRAM bounded.
+        batch_n = 4 if w * h > 2_500_000 else 8
+        src_pool = _PinnedPool(source.elems, source.torch_dtype, max_cached=batch_n + 6)
+        out_pool = _PinnedPool(colors.elems, colors.torch_dtype, max_cached=14) if (fx or enhance) else src_pool
+        gpu_out = torch.empty(colors.elems, dtype=colors.torch_dtype, device="cuda") if (fx or enhance) else None
+        read_q, write_q = queue.Queue(maxsize=batch_n + 2), queue.Queue(maxsize=8)
+        stop_io, write_err = threading.Event(), [None]
+
         with open(LOG, "wb") as log:
-            dec = subprocess.Popen(decode, stdout=subprocess.PIPE, stderr=log, creationflags=NO_WINDOW)
-            enc = subprocess.Popen(encode, stdin=subprocess.PIPE, stderr=log, creationflags=NO_WINDOW)
+            dec = subprocess.Popen(decode, stdout=subprocess.PIPE, stderr=log, bufsize=1024 * 1024, creationflags=NO_WINDOW)
+            enc = subprocess.Popen(encode, stdin=subprocess.PIPE, stderr=log, bufsize=1024 * 1024, creationflags=NO_WINDOW)
 
-            # Reading and writing run beside the GPU work, one frame ahead and one behind, so that it does not wait.
-            reader, writer, written = ThreadPoolExecutor(1), ThreadPoolExecutor(1), None
+            def put_stopping(q, item):
+                while not stop_io.is_set():
+                    try:
+                        q.put(item, timeout=0.05)
+                        return True
+                    except queue.Full:
+                        pass
+                return False
 
-            def read():
-                raw = bytearray(source.size)
-                return raw if dec.stdout.readinto(raw) == source.size else None
+            def reader_loop():
+                try:
+                    while not stop_io.is_set():
+                        buf = src_pool.acquire()
+                        if dec.stdout.readinto(buf.view) != source.size:
+                            buf.release()
+                            break
+                        if not put_stopping(read_q, buf):
+                            buf.release()
+                            break
+                finally:
+                    put_stopping(read_q, None)
 
-            def write(frame):
-                nonlocal k, written
+            def writer_loop():
+                written_n = 0
+                try:
+                    while (item := write_q.get()) is not None:
+                        buf, ev = item
+                        try:
+                            if stop_io.is_set() or write_err[0] is not None:
+                                continue
+                            if ev is not None:
+                                ev.synchronize()
+                            enc.stdin.write(buf.view)
+                            written_n += 1
+                            self.done_frames = written_n
+                            self._set_last(buf)
+                        except OSError as e:
+                            write_err[0] = e
+                            stop_io.set()
+                        finally:
+                            buf.release()
+                finally:
+                    _drain(write_q, lambda item: item[0].release())
+
+            reader_t = threading.Thread(target=reader_loop, daemon=True)
+            writer_t = threading.Thread(target=writer_loop, daemon=True)
+            reader_t.start()
+            writer_t.start()
+
+            def check_ok():
                 if self._stop.is_set():
                     raise Cancelled
-                if written:
-                    written.result()  # raises what went wrong with the frame before
-                written = writer.submit(enc.stdin.write, frame)
-                k += 1
-                self.done_frames, self.last = k, frame
+                if write_err[0] is not None:
+                    raise write_err[0]
 
-            def generate(a, b, t):
-                self.generated += 1
-                return colors.to_yuv(torch.from_dlpack(fx.run_at_timestep(a.rgb, b.rgb, t).image))
+            def read_next():
+                while True:
+                    check_ok()
+                    try:
+                        return read_q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
 
-            def fill(before, a, b, after):
-                """Write everything from frame a up to frame b, the newest pair but one."""
-                flash, sources = flashes.is_flash(a.thumb, b.thumb), None
-                around = [f.thumb for f in (before, a, b, after)] if before and after else None
-                back = bool(around) and flashes.goes_back(*around)
-                if flash and around and not back:
-                    flash = not (flashes.is_fade(*around)
-                                 or flashes.is_movement(*around) and not flashes.title_switches(a.detail, b.detail))
-                switch = flashes.switch_mask(before.detail, a.detail, b.detail, after.detail) if around else None
-                if flash:
-                    sources = flashes.flash_source(a, after, b), flashes.flash_source(b, before, a)
-                    at, held = float((n - 1) / src), sources == (None, None)
-                    is_cut = held and around and not back
-                    if not is_cut:
-                        self.flashes.append(at)
-                    self.note(f"{'cut' if is_cut else 'flash'} at {int(at // 60)}:{at % 60:06.3f}, "
-                              + ("holding original frames" if held else "keeping the motion"))
-                while (t := float(k * step - (n - 1))) < 1 - SNAP:
-                    if t < SNAP:
-                        write(a.raw)
+            def enqueue_write(buf, ev=None):
+                nonlocal k
+                while True:
+                    try:
+                        check_ok()
+                        write_q.put((buf, ev), timeout=0.05)
+                        k += 1
+                        return
+                    except queue.Full:
                         continue
-                    near, source = (a, (b, None)) if t < 0.5 else (b, (a, None))
-                    if flash:
-                        source = sources[0] if near is a else sources[1]
-                    if not source:
-                        self.held += 1
-                        write(near.raw)
-                        continue
-                    other, *masks = source
-                    if near is a:
-                        frame = generate(a, other, t if other is b else t / 2)
-                    else:
-                        frame = generate(other, b, t if other is a else (1 + t) / 2)
-                    masks = [m for m in (*masks, switch) if m is not None]
-                    write(colors.dump(colors.keep(near.raw, frame, *masks) if masks else frame))
+                    except BaseException:
+                        buf.release()
+                        raise
+
+            def upload(src_buf, release=False):
+                gpu = source.load_raw(src_buf.tensor)
+                ev = torch.cuda.Event()
+                ev.record()
+                src_buf.recycle_event = ev
+                if release:
+                    src_buf.release()
+                return gpu
+
+            def copy_d2h(gpu_tensor):
+                out_buf = out_pool.acquire()
+                out_buf.tensor.copy_(gpu_tensor, non_blocking=True)
+                ev = torch.cuda.Event()
+                ev.record()
+                out_buf.recycle_event = ev
+                return out_buf, ev
+
+            def write_original(frame):
+                enqueue_write(frame.raw.retain()) if frame.raw is not None else enqueue_write(*copy_d2h(frame.yuv))
+
+            detector = flashes.Detector() if fx else None
+            prev3, live_bufs = [None, None, None], set()
 
             try:
                 self.started = time.monotonic()
-                before = a = b = None  # the newest frame waits one round, so that a flash can look past itself
-                ahead = reader.submit(read)
-                while True:
-                    raw = ahead.result()
-                    if raw:
-                        ahead = reader.submit(read)
-                    if raw and enhance:
-                        raw = enhance(raw)
-                    if not fx:  # the frame rate stays, so there is nothing to look for between the frames
-                        if not raw:
-                            break
-                        write(raw)
-                        continue
-                    new = colors.frame(raw) if raw else None
-                    if a:
-                        fill(before, a, b, new)
-                    if not new:
-                        break
-                    before, a, b, n = a, b, new, n + 1 if b else 0
-                if not k and not b:
+                if not fx:  # the frame rate stays, so there is nothing to look for between the frames
+                    while (src_buf := read_next()) is not None:
+                        if not enhance:
+                            enqueue_write(src_buf)
+                            continue
+                        colors.to_yuv_raw(enhance.run_gpu(upload(src_buf, release=True)), out=gpu_out)
+                        enqueue_write(*copy_d2h(gpu_out))
+                else:
+                    eof = False
+                    while not eof:
+                        batch = []
+                        for _ in range(batch_n):
+                            src_buf = read_next()
+                            if src_buf is None:
+                                eof = True
+                                break
+                            if enhance:
+                                rgb = enhance.run_gpu(upload(src_buf, release=True), copy_rgb=True)
+                                yuv = colors.to_yuv_raw(rgb)
+                                batch.append(Frame(None, yuv, rgb, *colors.brightness(yuv)))
+                            else:
+                                yuv = upload(src_buf)
+                                live_bufs.add(src_buf)
+                                batch.append(Frame(src_buf, yuv, colors.to_rgb(yuv), *colors.brightness(yuv)))
+
+                        ready, evicted = [], []
+                        for new in (*batch, *([None] if eof else [])):
+                            before, a, b = prev3
+                            if a is not None:
+                                ready.append((before, a, b, new, n))
+                            if new is None:
+                                break
+                            if before is not None and before.raw is not None:
+                                evicted.append(before.raw)
+                            prev3 = [a, b, new]
+                            n = n + 1 if b is not None else 0
+
+                        analyses = detector.analyze_batch([(bf, a, b, af) for bf, a, b, af, _ in ready])
+                        for (before, a, b, after, pair_n), (flash, back, switch, sources) in zip(ready, analyses):
+                            if flash:
+                                at, held = float((pair_n - 1) / src), sources == (None, None)
+                                is_cut = held and bool(before and after) and not back
+                                if not is_cut:
+                                    self.flashes.append(at)
+                                self.note(f"{'cut' if is_cut else 'flash'} at {int(at // 60)}:{at % 60:06.3f}, "
+                                          + ("holding original frames" if held else "keeping the motion"))
+                            while (t := float(k * step - (pair_n - 1))) < 1 - SNAP:
+                                if t < SNAP:
+                                    write_original(a)
+                                    continue
+                                near, src_pair = (a, (b, None)) if t < 0.5 else (b, (a, None))
+                                if flash:
+                                    src_pair = sources[0] if near is a else sources[1]
+                                if not src_pair:
+                                    self.held += 1
+                                    write_original(near)
+                                    continue
+                                other, *masks = src_pair
+                                masks = tuple(m for m in (*masks, switch) if m is not None)
+                                p1, p2, tt = ((a, other, t if other is b else t / 2) if near is a
+                                              else (other, b, t if other is a else (1 + t) / 2))
+                                self.generated += 1
+                                packed = torch.from_dlpack(fx.run_at_timestep(p1.rgb, p2.rgb, tt, non_blocking=True).image)
+                                colors.to_yuv_raw(packed, orig=near.yuv if masks else None, masks=masks, out=gpu_out)
+                                enqueue_write(*copy_d2h(gpu_out))
+
+                        for buf in evicted:
+                            live_bufs.discard(buf)
+                            buf.release()
+
+                b = prev3[2]
+                if not k and b is None:
                     raise Failed("No frames could be read from this video.")
-                while b and k * step < n + 1:
-                    write(b.raw)
-                if written:
-                    written.result()
+                while b is not None and k * step < n + 1:
+                    write_original(b)
+
+                write_q.put(None)
+                writer_t.join()
+                if write_err[0] is not None:
+                    raise write_err[0]
                 enc.stdin.close()
                 if dec.wait() or enc.wait():
                     raise OSError
@@ -543,13 +793,26 @@ class Job:
                 lines = LOG.read_text("utf-8", "replace").strip().splitlines()
                 raise Failed("The video could not be written: " + (lines[0] if lines else "unknown ffmpeg error")) from e
             finally:
+                stop_io.set()
                 for p in (dec, enc):
                     if p.poll() is None:
                         p.kill()
                     p.wait()
-                reader.shutdown()  # only now, because a thread can wait for a program that has just ended
-                writer.shutdown()
+                _drain(read_q, lambda buf: buf.release())
+                if writer_t.is_alive():
+                    _drain(write_q, lambda item: item[0].release())
+                    try:
+                        write_q.put_nowait(None)
+                    except queue.Full:
+                        pass
+                reader_t.join()
+                writer_t.join()
+                torch.cuda.synchronize()
+                for buf in live_bufs:
+                    buf.release()
                 for effect in filter(None, (fx, enhance)):
                     effect.close()
-                before = a = b = new = None
+                prev3 = live_bufs = gpu_out = None
+                src_pool.close()
+                out_pool.close()
                 torch.cuda.empty_cache()
