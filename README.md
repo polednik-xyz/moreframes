@@ -79,6 +79,7 @@ npx @tauri-apps/cli@2.13.1 build
 | `ui/` | the interface, plain HTML, CSS and JavaScript |
 | `engine.py` | all video work |
 | `flashes.py` | tells flashes and switching letters from movement |
+| `kernels.py` | single-pass CUDA kernels for colour conversion, masking and flash checks |
 | `worker.py` | connects the two |
 | `runtime.json` | every file downloaded on first start, with its checksum, written by `tools/lock.py` |
 
