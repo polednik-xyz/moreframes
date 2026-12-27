@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -184,12 +185,13 @@ def pack(rgb):
     """Red, green and blue (0-1023) as the packed 10-bit pixels the model takes."""
     import torch
     r, g, b = rgb
-    return (r | g << 10 | b << 20 | 3 << 30).to(torch.uint32)
+    return (r | g << 10 | b << 20 | -1 << 30).view(torch.uint32)  # the top two bits are set
 
 
 def unpack(packed):
     import torch
-    return torch.stack([(packed.long() >> s) & 1023 for s in (0, 10, 20)])
+    packed = packed.view(torch.int32)  # 64 bits would take twice the memory and time
+    return torch.stack([(packed >> s) & 1023 for s in (0, 10, 20)])
 
 
 class Colors:
@@ -205,40 +207,41 @@ class Colors:
         self.dtype, self.unit = ("uint16", 4) if info["ten_bit"] else ("uint8", 1)
         self.size = self.w * self.h * 3 // 2 * (2 if info["ten_bit"] else 1)
 
-    def load(self, raw, count=-1):
-        """Raw bytes as numbers on the GPU, all of them or the first `count`."""
+    def load(self, raw):
+        """A raw frame as numbers on the GPU. `raw` has to be writable, or torch complains."""
         import numpy as np
         import torch
-        return torch.from_numpy(np.frombuffer(raw, self.dtype, count).astype(self.dtype)).cuda().float()
+        return torch.from_numpy(np.frombuffer(raw, self.dtype)).cuda().float()
 
     def dump(self, x):
         import torch
-        return x.round().to(getattr(torch, self.dtype)).cpu().numpy().tobytes()
+        return memoryview(x.round().to(getattr(torch, self.dtype)).cpu().numpy()).cast("B")
 
     def frame(self, raw):
-        return Frame(raw, self.to_rgb(raw), *self.brightness(raw))
+        x = self.load(raw)
+        return Frame(raw, self.to_rgb(x), *self.brightness(x))
 
-    def brightness(self, raw):
+    def brightness(self, x):
         """The frame's brightness (16-235), shrunk to a short side of 90 and of at most 720 pixels.
 
         Levels outside 16-235 look the same as the limit, so an empty frame has to come out as one flat level.
         """
         import torch.nn.functional as F
-        y = (self.load(raw, self.w * self.h).view(1, 1, self.h, self.w) / self.unit).clamp(16, 235)
+        y = (x[:self.w * self.h].view(1, 1, self.h, self.w) / self.unit).clamp(16, 235)
         scales = (side / min(self.w, self.h) for side in (90, min(720, self.w, self.h)))
         return [F.interpolate(y, (max(1, round(self.h * s)), max(1, round(self.w * s))), mode="area") for s in scales]
 
-    def to_rgb(self, raw):
+    def to_rgb(self, x):
         import torch
         import torch.nn.functional as F
         w, h, n = self.w, self.h, self.w * self.h
-        x = self.load(raw) / self.unit
+        x = x / self.unit
         y = (x[:n].view(h, w) - 16) / 219
         c = (x[n:].view(1, 2, h // 2, w // 2) - 128) / 224
         cb, cr = F.interpolate(c, scale_factor=2, mode="bilinear")[0]
         r, b = y + 2 * (1 - self.kr) * cr, y + 2 * (1 - self.kb) * cb
         g = (y - self.kr * r - self.kb * b) / (1 - self.kr - self.kb)
-        return pack((torch.stack((r, g, b)).clamp(0, 1) * 1023).round().long())
+        return pack((torch.stack((r, g, b)).clamp(0, 1) * 1023).round().int())
 
     def to_yuv(self, packed):
         import torch
@@ -247,17 +250,17 @@ class Colors:
         y = self.kr * r + (1 - self.kr - self.kb) * g + self.kb * b
         c = F.avg_pool2d(torch.stack(((b - y) / (2 - 2 * self.kb), (r - y) / (2 - 2 * self.kr)))[None], 2)
         flat = torch.cat(((y * 219 + 16).flatten(), (c * 224 + 128).flatten()))
-        return self.dump(flat * self.unit)
+        return (flat * self.unit).round()
 
     def keep(self, original, generated, *masks):
         """The generated frame with the original pixels where any of the masks is 1."""
         import torch
         import torch.nn.functional as F
-        a, b = self.load(original), self.load(generated)
+        a = self.load(original)
         y, c = (torch.stack([F.interpolate(m, size, mode="bilinear").flatten() for m in masks]).amax(0)
                 for size in ((self.h, self.w), (self.h // 2, self.w // 2)))
         m = torch.cat((y, c, c))
-        return self.dump(a * m + b * (1 - m))
+        return a * m + generated * (1 - m)
 
 
 class Enhancer:
@@ -285,13 +288,13 @@ class Enhancer:
 
     def rgb(self, raw):
         import torch
-        x = self.source.to_rgb(raw)
+        x = self.source.to_rgb(self.source.load(raw))
         for fx in self.effects:
             x = torch.from_dlpack(fx.run(x).image).contiguous()  # its rows are padded at some widths
         return x
 
     def __call__(self, raw):
-        return self.target.to_yuv(self.rgb(raw))
+        return self.target.dump(self.target.to_yuv(self.rgb(raw)))
 
     def close(self):
         for fx in self.effects:
@@ -329,12 +332,12 @@ def compare(info, enhancer, at, width, height, center):
     See `png` for the size and `center`. The spot is [x, y] from 0 to 1, ready to be a `center`.
     """
     import torch.nn.functional as F
-    raw = run(*decode_command(info, "-ss", f"{at:.3f}")[:-1], "-frames:v", "1", "-")
+    raw = bytearray(run(*decode_command(info, "-ss", f"{at:.3f}")[:-1], "-frames:v", "1", "-"))
     if len(raw) != enhancer.source.size:
         raise Failed("This frame could not be read.")
     after = enhancer.rgb(raw)
-    x = unpack(enhancer.source.to_rgb(raw))[None].float()
-    x = F.interpolate(x, after.shape, mode="bicubic").clamp(0, 1023).round().long()[0]
+    x = unpack(enhancer.source.to_rgb(enhancer.source.load(raw)))[None].float()
+    x = F.interpolate(x, after.shape, mode="bicubic").clamp(0, 1023).round().int()[0]
     # Averaged over blocks, so that a single bright edge does not win over an area of noise.
     h, w = after.shape
     side = min(256, h, w)
@@ -374,7 +377,8 @@ class Job:
 
     def snapshot(self, width, height):
         """The newest finished frame as a small PNG."""
-        return png(Colors(self.picture).to_rgb(self.last), width, height) if self.last else None
+        colors, last = Colors(self.picture), self.last
+        return png(colors.to_rgb(colors.load(last)), width, height) if last else None
 
     def status(self, seen):
         """`seen` is how many log lines the caller already has."""
@@ -446,11 +450,20 @@ class Job:
             dec = subprocess.Popen(decode, stdout=subprocess.PIPE, stderr=log, creationflags=NO_WINDOW)
             enc = subprocess.Popen(encode, stdin=subprocess.PIPE, stderr=log, creationflags=NO_WINDOW)
 
+            # Reading and writing run beside the GPU work, one frame ahead and one behind, so that it does not wait.
+            reader, writer, written = ThreadPoolExecutor(1), ThreadPoolExecutor(1), None
+
+            def read():
+                raw = bytearray(source.size)
+                return raw if dec.stdout.readinto(raw) == source.size else None
+
             def write(frame):
-                nonlocal k
+                nonlocal k, written
                 if self._stop.is_set():
                     raise Cancelled
-                enc.stdin.write(frame)
+                if written:
+                    written.result()  # raises what went wrong with the frame before
+                written = writer.submit(enc.stdin.write, frame)
                 k += 1
                 self.done_frames, self.last = k, frame
 
@@ -492,22 +505,24 @@ class Job:
                     else:
                         frame = generate(other, b, t if other is a else (1 + t) / 2)
                     masks = [m for m in (*masks, switch) if m is not None]
-                    write(colors.keep(near.raw, frame, *masks) if masks else frame)
+                    write(colors.dump(colors.keep(near.raw, frame, *masks) if masks else frame))
 
             try:
                 self.started = time.monotonic()
                 before = a = b = None  # the newest frame waits one round, so that a flash can look past itself
+                ahead = reader.submit(read)
                 while True:
-                    raw = dec.stdout.read(source.size)
-                    whole = len(raw) == source.size
-                    if whole and enhance:
+                    raw = ahead.result()
+                    if raw:
+                        ahead = reader.submit(read)
+                    if raw and enhance:
                         raw = enhance(raw)
                     if not fx:  # the frame rate stays, so there is nothing to look for between the frames
-                        if not whole:
+                        if not raw:
                             break
                         write(raw)
                         continue
-                    new = colors.frame(raw) if whole else None
+                    new = colors.frame(raw) if raw else None
                     if a:
                         fill(before, a, b, new)
                     if not new:
@@ -517,6 +532,8 @@ class Job:
                     raise Failed("No frames could be read from this video.")
                 while b and k * step < n + 1:
                     write(b.raw)
+                if written:
+                    written.result()
                 enc.stdin.close()
                 if dec.wait() or enc.wait():
                     raise OSError
@@ -530,6 +547,8 @@ class Job:
                     if p.poll() is None:
                         p.kill()
                     p.wait()
+                reader.shutdown()  # only now, because a thread can wait for a program that has just ended
+                writer.shutdown()
                 for effect in filter(None, (fx, enhance)):
                     effect.close()
                 before = a = b = new = None
