@@ -78,6 +78,7 @@ npx @tauri-apps/cli@2.13.1 build
 | `src-tauri/` | the desktop window, the first-run download and the installer, in Rust with Tauri |
 | `ui/` | the interface, plain HTML, CSS and JavaScript |
 | `engine.py` | all video work |
+| `flashes.py` | tells flashes and switching letters from movement |
 | `worker.py` | connects the two |
 | `runtime.json` | every file downloaded on first start, with its checksum, written by `tools/lock.py` |
 

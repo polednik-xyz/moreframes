@@ -39,9 +39,8 @@ class Worker:
         self._clips.pop(path, None)
         info = self._info(path)
         return {
-            **{k: info[k] for k in ("width", "height", "duration", "codec", "pix_fmt", "bit_rate", "size", "audio", "hdr")},
+            **{k: info[k] for k in ("width", "height", "duration", "codec", "size", "hdr")},
             "path": path, "name": Path(path).name, "fps": float(info["fps"]),
-            "color": info["tags"].get("color_space"), "transfer": info["tags"].get("color_transfer"),
             "poster": data_url(engine.poster(info, info["duration"] * 0.3, 960, 960), "jpeg"),
         }
 
@@ -97,7 +96,7 @@ class Worker:
     def system(self):
         def run(*command):
             try:
-                return subprocess.run(command, capture_output=True, text=True, creationflags=engine.NO_WINDOW).stdout
+                return engine.run(*command, text=True)
             except OSError:
                 return ""
         gpu = run("nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader").strip().splitlines()
@@ -110,8 +109,7 @@ class Worker:
         # One short call per second. A single looping nvidia-smi keeps running if the app is killed, and its output lags.
         while not self._closing.wait(1):
             try:
-                line = subprocess.run(GPU, capture_output=True, text=True, timeout=10,
-                                      creationflags=engine.NO_WINDOW).stdout
+                line = engine.run(*GPU, text=True, timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 line = ""
             values = [float(x) if x.replace(".", "", 1).isdigit() else None for x in line.strip().split(", ")]

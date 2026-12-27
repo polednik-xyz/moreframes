@@ -1,7 +1,7 @@
 /* The preview (#stage): the frame at the playhead, before and after. Below it the clip bar (#cut) with the timeline. */
-import { $, bytes, choice, clock, el, emit, engine, icon, num, on, say, state, wanted } from "./core.js";
+import { $, bytes, calm, choice, clock, el, emit, engine, icon, num, on, reason, say, shortSide, state, wanted } from "./core.js";
 
-const calm = matchMedia("(prefers-reduced-motion: reduce)"), ease = "cubic-bezier(.16, 1, .3, 1)";
+const ease = "cubic-bezier(.16, 1, .3, 1)", ms = n => calm.matches ? 0 : n;
 const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
 const stage = $("stage"), before = layer("Before"), after = layer("After");
 const slider = el("input", { type: "range", min: 0, max: 100, step: 1, value: 50, className: "slider", aria: { label: "Divider between before and after" } });
@@ -18,7 +18,7 @@ let look0, timer;
 function layer(name) { return el("div", { className: `layer ${name.toLowerCase()}` }, el("div", { className: "pics" }), el("span", { className: "tag" }, name)); }
 
 /* What the engine would make */
-const grow = clip => Math.max(1, state.settings.size / Math.min(clip.width, clip.height));
+const grow = clip => Math.max(1, state.settings.size / shortSide(clip));
 const effect = clip => clip.hdr ? "" : [state.settings.clean, grow(clip)].join();
 const comparing = clip => !!clip && !state.running && !["", "0,1"].includes(effect(clip));
 const look = clip => [clip.path, clip.at, effect(clip)].join("|");
@@ -43,10 +43,10 @@ async function picture(url, crop) {
 function lay(where, img, fade) {
   const pics = where.firstChild, old = [...pics.children];
   pics.append(img);
-  if (fade) img.animate([{ opacity: 0 }, { opacity: 1 }], { duration: calm.matches ? 0 : 200, easing: "ease-out" });
+  if (fade) img.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms(200), easing: "ease-out" });
   const last = fade && old.pop();
   old.forEach(o => o.remove());
-  if (last) last.animate([{ opacity: 1 }, { opacity: 0 }], { duration: calm.matches ? 0 : 200, delay: calm.matches ? 0 : 100, fill: "forwards" }).finished.then(() => last.remove());
+  if (last) last.animate([{ opacity: 1 }, { opacity: 0 }], { duration: ms(200), delay: ms(100), fill: "forwards" }).finished.then(() => last.remove());
 }
 
 /** Where the picture lies on the stage, and the divider on it. */
@@ -76,9 +76,14 @@ function pair(is, closer) {
     if (!calm.matches) stage.animate([{ "--split": `${box.x + box.w}px` }, { "--split": `${box.x + box.w * split}px` }], { duration: 800, delay: 150, fill: "backwards", easing: ease });
   }
 }
+/** Where on the picture the mouse is, 0-1 inside it. */
+function under(e) {
+  const at = stage.getBoundingClientRect();
+  return [(e.clientX - at.left - stage.clientLeft - box.x) / box.w, (e.clientY - at.top - stage.clientTop - box.y) / box.h];
+}
 const busy = is => stage.classList.toggle("busy", is);
 function tell(text, bad) { note.textContent = text; note.classList.toggle("bad", !!bad); if (bad) say(text); }
-function failed(e) { busy(false); tell(String(e.message ?? e), true); }
+function failed(e) { busy(false); tell(reason(e), true); }
 
 const frames = lane(async () => {
   const clip = state.current;
@@ -121,7 +126,7 @@ function magnified([x, y]) {
   const dx = (.5 - middle(x, real[0], W)) * real[0], dy = (.5 - middle(y, real[1], H)) * real[1];
   return `translate(${dx}px, ${dy}px) scale(${1 / fit})`;
 }
-const glide = (img, from, to) => img.animate([{ transform: from }, { transform: to }], { duration: calm.matches ? 0 : 250, easing: ease, fill: "forwards" });
+const glide = (img, from, to) => img.animate([{ transform: from }, { transform: to }], { duration: ms(250), easing: ease, fill: "forwards" });
 const choose = point => { stay = !point; zoomTo(point); };
 async function zoomTo(point) {
   const clip = state.current, from = zoom;
@@ -212,11 +217,11 @@ export function init() {
 
   slider.oninput = () => divide(slider.value / 100);
   knob.onpointerdown = e => { knob.setPointerCapture(e.pointerId); e.preventDefault(); slider.focus({ focusVisible: false }); };
-  knob.onpointermove = e => { if (knob.hasPointerCapture(e.pointerId)) divide(clamp((e.clientX - stage.getBoundingClientRect().left - stage.clientLeft - box.x) / box.w, 0, 1)); };
+  knob.onpointermove = e => { if (knob.hasPointerCapture(e.pointerId)) divide(clamp(under(e)[0], 0, 1)); };
   for (const where of [before, after]) where.onclick = e => {
     if (!stage.classList.contains("magnifies")) return;
-    const at = stage.getBoundingClientRect(), x = (e.clientX - at.left - stage.clientLeft - box.x) / box.w, y = (e.clientY - at.top - stage.clientTop - box.y) / box.h;
-    if (zoom) choose(null); else if (x >= 0 && x <= 1 && y >= 0 && y <= 1) choose([x, y]);
+    const point = under(e);
+    if (zoom) choose(null); else if (point.every(n => n >= 0 && n <= 1)) choose(point);
   };
   new ResizeObserver(() => { layout(); if (state.current && !lively) { if (!comparing(state.current)) frames(); whole = null; ask(300); } }).observe(stage);
 

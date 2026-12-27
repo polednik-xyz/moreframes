@@ -1,5 +1,5 @@
 /* The conversion: all waiting videos one after another, the panel that shows it, and what came out. */
-import { $, appWindow, bytes, clock, el, emit, engine, icon, invoke, num, on, say, show, state, ticks, toast, wanted } from "./core.js";
+import { $, appWindow, bytes, calm, clock, el, emit, engine, fileName, icon, invoke, num, on, reason, say, show, state, ticks, toast, wanted } from "./core.js";
 import { live } from "./stage.js";
 
 const wait = ms => new Promise(r => setTimeout(r, ms)), quiet = promise => Promise.resolve(promise).catch(() => {});
@@ -29,6 +29,8 @@ export function init() {
   /* Another video on screen must not show the pictures of the one being converted. */
   on("current", () => { if (state.running && state.current !== job?.clip) live(null); });
 }
+/** What Convert would convert. A failed video is tried again. */
+export const convertible = () => state.clips.filter(c => c.state === "ready" || c.state === "error");
 const inLine = () => state.clips.filter(c => c.state === "ready" || c.state === "loading").length;
 
 function swap(change) {
@@ -39,7 +41,7 @@ function swap(change) {
 
 export async function start() {
   if (state.running) return;
-  const clips = state.clips.filter(c => c.state === "ready" || c.state === "error");
+  const clips = convertible();
   if (!clips.length) return toast("No video is waiting. Add one, or choose Convert again under a finished one.");
   /* The work grows with the number of frames and their size. That makes one percentage and one time out of several videos. */
   jobs = clips.map(clip => ({ clip, wanted: wanted(clip), weight: (clip.end - clip.start) * (state.settings.fps || clip.fps) * clip.width * clip.height }));
@@ -89,7 +91,7 @@ async function convert() {
       await wait(250);
     }
   } catch (e) {
-    Object.assign(clip, { state: "error", message: String(e?.message ?? e) }); write(clip.message);
+    Object.assign(clip, { state: "error", message: reason(e) }); write(clip.message);
     quiet(engine("cancel"));
   }
   emit("clips");
@@ -101,7 +103,7 @@ async function cancel() {
   if (!job?.going) return; // nothing to stop yet, convert() does it as soon as there is
   try { await engine("cancel"); } catch (e) {
     if (!state.running) return;
-    stopped = false; ui.cancel.disabled = false; ui.cancel.textContent = "Cancel"; toast(`It could not be cancelled: ${e?.message ?? e}`);
+    stopped = false; ui.cancel.disabled = false; ui.cancel.textContent = "Cancel"; toast(`It could not be cancelled: ${reason(e)}`);
   }
 }
 
@@ -158,7 +160,7 @@ async function finish() {
     over = true;
     const inside = panel.contains(document.activeElement) || document.activeElement === document.body;
     ui.title.textContent = title;
-    ui.sub.textContent = alone ? jobs[0].clip.output?.split("\\").pop() ?? jobs[0].clip.name : `${good} of ${videos(jobs.length)} converted`;
+    ui.sub.textContent = alone ? fileName(jobs[0].clip.output ?? jobs[0].clip.path) : `${good} of ${videos(jobs.length)} converted`;
     ui.sub.title = alone ? jobs[0].clip.output ?? "" : "";
     if (good && !early) ui.percent.textContent = "100 %";
     ui.left.textContent = `${early || !good ? "stopped after" : "took"} ${took}`;
@@ -176,7 +178,7 @@ function result({ clip, last }, alone) {
   if (clip.state !== "done") return el("li", {}, alone ? null : el("h3", { className: "cutoff", title: clip.path }, clip.name),
     clip.state === "error" ? el("p", { className: "bad" }, clip.message) : el("p", { className: "muted" }, "Not converted yet."));
   const does = (command, label, sign, className) => el("button", { className, aria: alone ? {} : { label: `${label}: ${clip.name}` }, onclick: () => invoke(command, { path: clip.output }).catch(toast) }, icon(sign), label);
-  const name = clip.output.split("\\").pop();
+  const name = fileName(clip.output);
   return el("li", {},
     alone ? null : el("h3", { className: "cutoff", title: clip.output }, name),
     alone ? null : el("p", { className: "mono muted" }, `${num(last.frames)} frames, ${num(last.generated)} new, ${bytes(last.size)}`),
@@ -184,7 +186,7 @@ function result({ clip, last }, alone) {
 }
 
 function wave() {
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  if (calm.matches) return;
   [...ui.ticks.children].forEach((tick, i) => tick.animate({ scale: ["1 1", tick.classList.contains("real") ? "1 .5" : "1 1.9", "1 1"] }, { duration: 380, delay: 150 + i * 14, easing: "ease-in-out" }));
 }
 

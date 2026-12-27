@@ -54,6 +54,12 @@ export function toast(text) {
   $("toast").textContent = text; $("toast").hidden = false;
   clearTimeout(toast.timer); toast.timer = setTimeout(() => $("toast").hidden = true, 6000);
 }
+/** Animations and smooth moves are off in Windows. */
+export const calm = matchMedia("(prefers-reduced-motion: reduce)");
+/** The side that sizes like 1080p are measured by. */
+export const shortSide = clip => Math.min(clip.width, clip.height);
+export const fileName = path => path.split(/[\\/]/).pop();
+export const reason = e => String(e?.message ?? e);
 export const say = text => $("live").textContent = text;
 
 /** A <fieldset class="choice">. options: [{ value, label, disabled }]. Returns the element with .update(options, value). */

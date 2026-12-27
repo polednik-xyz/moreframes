@@ -20,7 +20,7 @@
     "publisher": "polednik-xyz",
     "copyright": "MIT licence",
     "shortDescription": "Smoother, cleaner and larger video",
-    "resources": { "../engine.py": "engine.py", "../worker.py": "worker.py" },
+    "resources": { "../engine.py": "engine.py", "../flashes.py": "flashes.py", "../worker.py": "worker.py" },
     "windows": { "nsis": { "installMode": "currentUser", "installerIcon": "../ui/icon.ico", "installerHooks": "uninstall.nsh" } }
   }
 }
