@@ -71,7 +71,7 @@ async function convert() {
   Object.assign(clip, { state: "running", progress: 0, message: "", output: null });
   ui.title.textContent = jobs.length > 1 ? `Converting ${jobs.indexOf(job) + 1} of ${jobs.length}` : "Converting";
   ui.sub.textContent = ui.sub.title = clip.name;
-  facts({ frames: 0, total: 0, generated: 0, held: 0, flashes: [], size: 0, progress: 0 });
+  facts({ frames: 0, total: 0, generated: 0, high_frames: 0, held: 0, flashes: [], size: 0, progress: 0 });
   if (jobs.length > 1) write(clip.name);
   emit("clips"); show(clip);
   try {
@@ -129,10 +129,13 @@ function progress(part) {
 
 function facts(s, end) {
   const length = job.wanted.end - job.wanted.start, flashes = s.flashes.length;
+  const mode = job.wanted.quality === "medium" ? " · Medium"
+    : job.wanted.quality === "auto" ? (s.generated ? ` · ${Math.round((s.high_frames ?? 0) * 100 / s.generated)}% High` : " · Auto")
+    : "";
   const rows = [
     ["Frames", end ? num(s.frames) : `${num(s.frames)} / ${s.total ? num(s.total) : "–"}`],
     ["Speed", s.speed ? `${s.speed.toFixed(1)} fps, ${(s.speed * length / s.total).toFixed(1)}× playback` : "–"],
-    ["New frames", job.wanted.fps ? num(s.generated) : "none, same frame rate"],
+    ["New frames", job.wanted.fps ? `${num(s.generated)}${mode}` : "none, same frame rate"],
     job.wanted.fps && ["Held", `${num(s.held)} frame${s.held === 1 ? "" : "s"}, ${flashes} flash${flashes === 1 ? "" : "es"}`],
     [end ? "Size" : "Size so far", bytes(s.size)],
     end ? ["Bit rate", `${num(s.size * 8 / length / 1e6, 1)} Mb/s`] : ["Estimated size", s.progress > .03 ? `~${bytes(s.size / s.progress)}` : "–"],

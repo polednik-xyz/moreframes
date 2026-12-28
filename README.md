@@ -46,6 +46,7 @@ Frames are cleaned and enlarged first and the new ones are drawn after that, so 
 - **Several videos in a row.** Add as many as you like, they convert one after another.
 - **Trim.** Convert only the part you need.
 - **Any target** from 25 to 240 fps, with buttons for 48, 60, 90, 120, 144 and 240.
+- **Medium, Auto or High frame quality.** High is the default for the sharpest fast motion and moving text; Auto switches between Medium on steady scenes and High on fast motion; Medium converts faster throughout.
 - **Small files.** AV1 by default. H.264 is there for older phones, TVs and video editors, at about 2 to 2.5 times the size.
 - **Original frames are not altered** when clean-up and size are off. Every original frame that falls exactly on a step of the new frame rate goes to the encoder unchanged. From 24 fps that is all of them at 48, 120 and 240, and every second one at 60.
 - **Clean cuts.** At a cut it shows an original frame, so two shots do not melt together.

@@ -7,10 +7,10 @@ export const listen = window.__TAURI__.event.listen;
 export const engine = (method, ...args) => invoke("call", { method, args });
 
 /* clips: [{ ...what worker.open returned, start, end, at, state: "ready"|"running"|"done"|"error", output, message }]
-   settings: { fps: 0 = keep, clean: 0-3, size: 0 = keep | 1080 | 1440 | 2160, codec: "av1"|"h264" }, for all clips */
+   settings: { fps: 0 = keep, quality: "high"|"auto"|"medium", clean: 0-3, size: 0 = keep | 1080 | 1440 | 2160, codec: "av1"|"h264" }, for all clips */
 export const state = {
   clips: [], current: null, running: false,
-  settings: { fps: 60, clean: 0, size: 0, codec: "av1", ...JSON.parse(localStorage.getItem("settings") ?? "{}") },
+  settings: { fps: 60, quality: "high", clean: 0, size: 0, codec: "av1", ...JSON.parse(localStorage.getItem("settings") ?? "{}") },
 };
 /** What the engine needs for one clip. */
 export const wanted = clip => ({ ...state.settings, ...(clip.hdr && { clean: 0, size: 0 }), start: clip.start, end: clip.end });
