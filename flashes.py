@@ -251,8 +251,8 @@ def flash_source(near, partner, across, _stats=None):
 class Detector:
     """Reuses per-frame pooling and window differences and batches initial checks into one GPU sync."""
 
-    def __init__(self):
-        self._thumbs, self._diffs = {}, {}
+    def __init__(self, track_motion=False):
+        self._thumbs, self._diffs, self._motion, self._track_motion = {}, {}, {}, track_motion
 
     def _stat(self, thumb):
         entry = self._thumbs.get(id(thumb))
@@ -260,6 +260,15 @@ class Detector:
             entry = (thumb, _thumb_stats(thumb))
             self._thumbs[id(thumb)] = entry
         return entry[1]
+
+    def _motion_stat(self, detail):
+        entry = self._motion.get(id(detail))
+        if entry is None:
+            s = max(1, round(min(detail.shape[-2:]) / 180))
+            q = F.avg_pool2d(detail, s) if s > 1 else detail
+            entry = (detail, q, _max_pool_sep(q, 7, 7, 3, 3), -_max_pool_sep(-q, 7, 7, 3, 3))
+            self._motion[id(detail)] = entry
+        return entry[1:]
 
     def _differ_sq(self, x, y):
         key = (id(x), id(y))
@@ -270,7 +279,10 @@ class Detector:
         return entry[2]
 
     def analyze_batch(self, pairs):
-        """Analyzes a batch of `(before, a, b, after)` tuples with a single initial GPU sync."""
+        """Analyzes a batch of `(before, a, b, after)` tuples with a single initial GPU sync.
+
+        Returns `(flash, back, switch, sources, fast_motion)` per pair.
+        """
         if not pairs:
             return []
         # Keep cached tensors alive until pruned here so Python cannot reuse an evicted tensor's id().
@@ -278,6 +290,8 @@ class Detector:
         live_t, live_d = {id(f.thumb) for f in live}, {id(f.detail) for f in live}
         self._thumbs = {k: v for k, v in self._thumbs.items() if k in live_t}
         self._diffs = {k: v for k, v in self._diffs.items() if k[0] in live_d and k[1] in live_d}
+        if self._track_motion:
+            self._motion = {k: v for k, v in self._motion.items() if k in live_d}
 
         staged, flags = [], []
         for before, a, b, after in pairs:
@@ -286,16 +300,25 @@ class Detector:
                 diff_ab = (a.detail - b.detail).abs()
                 bright = ((diff_ab > 77) & (torch.maximum(a.detail, b.detail) > 188)).float()
                 bwin = _avg_pool_16(bright) > 0.15
-                flags.extend((j, bwin.any()))
+                has_b = bwin.any()
                 staged.append((diff_ab, bright, bwin))
             else:
-                flags.extend((j, j.new_zeros(())))
+                has_b = j.new_zeros(())
                 staged.append(None)
+            if self._track_motion:
+                qa, ha, la = self._motion_stat(a.detail)
+                qb, hb, lb = self._motion_stat(b.detail)
+                m = torch.maximum(torch.maximum(qa - hb, lb - qa), torch.maximum(qb - ha, la - qb)).clamp_(min=0)
+                kh, kw = min(8, m.shape[-2]), min(8, m.shape[-1])
+                fast = F.avg_pool2d(m, (kh, kw), (max(1, kh // 2), max(1, kw // 2))).amax() >= 12.0
+            else:
+                fast = j.new_zeros(())
+            flags.extend((j, has_b, fast))
 
         bits = torch.stack(flags).bool().tolist()  # one GPU sync for the entire batch
         out = []
         for idx, (before, a, b, after) in enumerate(pairs):
-            jumped, has_bright = bits[2 * idx], bits[2 * idx + 1]
+            jumped, has_bright, fast = bits[3 * idx], bits[3 * idx + 1], bits[3 * idx + 2]
             around = (before.thumb, a.thumb, b.thumb, after.thumb) if before and after else None
             flash = _flash_after_pan(a.thumb, b.thumb) if jumped else False
             back = bool(around) and flash and goes_back(*around)
@@ -307,5 +330,5 @@ class Detector:
                       if has_bright else None)
             sources = (flash_source(a, after, b, self._stat),
                        flash_source(b, before, a, self._stat)) if flash else None
-            out.append((flash, back, switch, sources))
+            out.append((flash, back, switch, sources, fast))
         return out

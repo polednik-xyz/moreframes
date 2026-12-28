@@ -31,6 +31,7 @@ MATRICES = {"bt709": HD, "smpte170m": SD, "bt470bg": SD, "bt2020nc": UHD}
 MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac"}
 SNAP = 0.02  # closer than this to a real frame: use the real frame
 CODECS = ("av1", "h264")
+QUALITIES = ("high", "auto", "medium")
 CLEAN = (0, 0.35, 0.65, 1.0)  # how strongly noise is removed: off, light, medium, strong
 SIZES = {1080: "1080p", 1440: "1440p", 2160: "4K"}  # by the short side, so upright videos work too
 # bytes/pinned buffer (or None when enhanced and copied lazily), GPU YUV, model input, brightness at 90 and 720
@@ -130,6 +131,7 @@ def probe(path):
         "path": str(path), "width": w // 2 * 2, "height": h // 2 * 2, "fps": fps, "duration": duration,
         "sar": None if sar in ("1/1", "0/1", "1/0", "N/A") else sar,
         "ten_bit": "10" in v.get("pix_fmt", "") or "12" in v.get("pix_fmt", ""),
+        "hw_av1": v.get("codec_name") == "av1" and v.get("pix_fmt") in ("yuv420p", "yuv420p10le") and max(w, h) <= 8192,
         "range": "pc" if v.get("color_range") == "pc" else "tv",
         "matrix": MATRICES.get(v.get("color_space"), HD if min(w, h) >= 720 else SD),
         "hdr": v.get("color_transfer") in ("smpte2084", "arib-std-b67"),
@@ -155,11 +157,11 @@ def target_rate(src, wanted):
 def make_plan(info, wanted):
     """Fills in and checks what the user asked for.
 
-    `wanted` may hold fps (0 keeps the frame rate), size (0 keeps it, or a key of SIZES), clean (0-3), codec, and
-    start and end in seconds. Returns it with the output's rate, picture and name.
+    `wanted` may hold fps (0 keeps the frame rate), quality ("high", "auto" or "medium"), size (0 keeps it, or a key of
+    SIZES), clean (0-3), codec, and start and end in seconds. Returns it with the output's rate, picture and name.
     """
-    p = {"fps": 0, "size": 0, "clean": 0, "codec": "av1", "start": 0, "end": 0, **wanted}
-    if p["codec"] not in CODECS or p["size"] not in (0, *SIZES) or p["clean"] not in range(len(CLEAN)):
+    p = {"fps": 0, "quality": "high", "size": 0, "clean": 0, "codec": "av1", "start": 0, "end": 0, **wanted}
+    if p["codec"] not in CODECS or p["quality"] not in QUALITIES or p["size"] not in (0, *SIZES) or p["clean"] not in range(len(CLEAN)):
         raise Failed("These settings are not valid.")
     if info["hdr"] and (p["size"] or p["clean"]):
         raise Failed("Clean-up and a larger size work only with SDR video. This one is HDR.")
@@ -218,7 +220,8 @@ def decode_command(info, *cut):
     vf = f"fps={info['fps']}:start_time=0,crop=trunc(iw/2)*2:trunc(ih/2)*2"
     if info["range"] == "pc":
         vf += ",scale=in_range=pc:out_range=tv"
-    return [FFMPEG, "-v", "error", *cut, *ONLY, "-i", info["path"], "-map", "0:V:0", "-an", "-sn",
+    hw = ["-hwaccel", "cuda"] if info.get("hw_av1") else []
+    return [FFMPEG, "-v", "error", *cut, *hw, *ONLY, "-i", info["path"], "-map", "0:V:0", "-an", "-sn",
             "-vf", f"{vf},format={pixel_format(info)}", "-f", "rawvideo", "-"]
 
 
@@ -481,7 +484,7 @@ class Job:
         self.info, self.plan = info, make_plan(info, wanted)
         self.state, self.message, self.output = "running", "", None
         self.done_frames, self.started = 0, None
-        self.generated, self.held, self.flashes, self.log, self.part = 0, 0, [], [], None
+        self.generated, self.generated_high, self.held, self.flashes, self.log, self.part = 0, 0, 0, [], [], None
         self.picture, self.rate, self.last = self.plan["picture"], self.plan["rate"], None
         self.total = max(1, math.ceil(self.picture["duration"] * self.rate))
         self._stop, self._last_lock = threading.Event(), threading.Lock()
@@ -536,7 +539,8 @@ class Job:
             size = 0
         return {"state": self.state, "progress": 1 if self.state == "done" else progress, "eta": eta, "speed": speed,
                 "message": self.message, "output": str(self.output) if self.output else None, "size": size,
-                "frames": self.done_frames, "total": self.total, "generated": self.generated, "held": self.held,
+                "frames": self.done_frames, "total": self.total, "generated": self.generated,
+                "high_frames": self.generated_high, "held": self.held,
                 "flashes": [t / self.picture["duration"] for t in self.flashes], "log": self.log[seen:]}
 
     def _guarded(self):
@@ -546,8 +550,10 @@ class Job:
             self._convert(part)
             os.replace(part, out)
             took = time.monotonic() - self.started
+            split = (f" ({self.generated_high} high, {self.generated - self.generated_high} medium)"
+                     if self.plan["quality"] == "auto" and self.generated else "")
             self.note(f"done in {took:.1f} s, {self.done_frames / took:.1f} fps, "
-                      f"{self.generated} generated, {self.held} held, {os.path.getsize(out) / 1e6:.1f} MB")
+                      f"{self.generated} generated{split}, {self.held} held, {os.path.getsize(out) / 1e6:.1f} MB")
             self.output, self.state = out, "done"
         except Cancelled:
             self.note("cancelled")
@@ -567,18 +573,39 @@ class Job:
         import torch
         from nvvfx import VideoFrameGeneration as VFG
 
+        def load_vfg(mode):
+            model = VFG(mode, image_encoding=VFG.ImageEncoding.RGB10A2)
+            model.input_width, model.input_height = w, h
+            model.automatic_shot_change_detection_enabled = True
+            try:
+                model.load()
+            except Exception:
+                model.close()
+                raise
+            return model
+
         w, h, src = self.picture["width"], self.picture["height"], self.info["fps"]
-        fx = enhance = None
+        fx = fx_med = enhance = None
         if self.rate != src:
             try:
-                fx = VFG(VFG.Mode.HIGH, image_encoding=VFG.ImageEncoding.RGB10A2)
-                fx.input_width, fx.input_height = w, h
-                fx.automatic_shot_change_detection_enabled = True
-                fx.load()
+                fx = load_vfg(VFG.Mode.MEDIUM if self.plan["quality"] == "medium" else VFG.Mode.HIGH)
             except Exception as e:
                 raise Failed(f"The graphics card could not start the model. It needs a GeForce RTX 40 or 50. ({e})") from e
         if self.plan["size"] or self.plan["clean"]:
-            enhance = Enhancer(self.info, self.plan)
+            try:
+                enhance = Enhancer(self.info, self.plan)
+            except Exception:
+                if fx:
+                    fx.close()
+                raise
+        if fx and self.plan["quality"] == "auto":
+            if h > w and h > 1280:
+                self.note("auto: using high quality for portrait video")
+            else:
+                try:
+                    fx_med = load_vfg(VFG.Mode.MEDIUM)
+                except Exception:
+                    self.note("auto: not enough video memory for second model, using high quality")
 
         LOG.parent.mkdir(exist_ok=True)
         colors, step, k, n = Colors(self.picture), src / self.rate, 0, 0
@@ -586,7 +613,8 @@ class Job:
         part_of = cut(self.plan) if self.picture["duration"] < self.info["duration"] else []
         decode = decode_command(self.info, *part_of)
         encode = encode_command(self.picture, self.rate, part, self.plan["codec"], *part_of)
-        self.note(f"model ready, {w}x{h}, {float(src):.3f} -> {float(self.rate):.3f} fps, {self.total} frames")
+        quality_note = f", {self.plan['quality']} quality" if fx else ""
+        self.note(f"model ready, {w}x{h}, {float(src):.3f} -> {float(self.rate):.3f} fps{quality_note}, {self.total} frames")
         for name, command in (("decode", decode), ("encode", encode)):
             self.note(f"{name}: {subprocess.list2cmdline(['ffmpeg', *command[1:]])}")
 
@@ -699,8 +727,8 @@ class Job:
             def write_original(frame):
                 enqueue_write(frame.raw.retain()) if frame.raw is not None else enqueue_write(*copy_d2h(frame.yuv))
 
-            detector = flashes.Detector() if fx else None
-            prev3, live_bufs = [None, None, None], set()
+            detector = flashes.Detector(track_motion=fx_med is not None) if fx else None
+            prev3, live_bufs, high_hold = [None, None, None], set(), 0
 
             try:
                 self.started = time.monotonic()
@@ -742,14 +770,23 @@ class Job:
                             n = n + 1 if b is not None else 0
 
                         analyses = detector.analyze_batch([(bf, a, b, af) for bf, a, b, af, _ in ready])
-                        for (before, a, b, after, pair_n), (flash, back, switch, sources) in zip(ready, analyses):
+                        for (before, a, b, after, pair_n), (flash, back, switch, sources, fast_motion) in zip(ready, analyses):
+                            held_pair = flash and sources == (None, None)
                             if flash:
-                                at, held = float((pair_n - 1) / src), sources == (None, None)
-                                is_cut = held and bool(before and after) and not back
+                                at = float((pair_n - 1) / src)
+                                is_cut = held_pair and bool(before and after) and not back
                                 if not is_cut:
                                     self.flashes.append(at)
                                 self.note(f"{'cut' if is_cut else 'flash'} at {int(at // 60)}:{at % 60:06.3f}, "
-                                          + ("holding original frames" if held else "keeping the motion"))
+                                          + ("holding original frames" if held_pair else "keeping the motion"))
+                            if fx_med is not None:
+                                if held_pair:
+                                    high_hold = 0
+                                elif fast_motion or flash:
+                                    high_hold = 2  # keep High for one trailing pair to avoid mid-motion flicker
+                                elif high_hold:
+                                    high_hold -= 1
+                            active_fx = fx if (fx_med is None or high_hold > 0) else fx_med
                             while (t := float(k * step - (pair_n - 1))) < 1 - SNAP:
                                 if t < SNAP:
                                     write_original(a)
@@ -766,7 +803,9 @@ class Job:
                                 p1, p2, tt = ((a, other, t if other is b else t / 2) if near is a
                                               else (other, b, t if other is a else (1 + t) / 2))
                                 self.generated += 1
-                                packed = torch.from_dlpack(fx.run_at_timestep(p1.rgb, p2.rgb, tt, non_blocking=True).image)
+                                if active_fx is fx and self.plan["quality"] != "medium":
+                                    self.generated_high += 1
+                                packed = torch.from_dlpack(active_fx.run_at_timestep(p1.rgb, p2.rgb, tt, non_blocking=True).image)
                                 colors.to_yuv_raw(packed, orig=near.yuv if masks else None, masks=masks, out=gpu_out)
                                 enqueue_write(*copy_d2h(gpu_out))
 
@@ -810,7 +849,7 @@ class Job:
                 torch.cuda.synchronize()
                 for buf in live_bufs:
                     buf.release()
-                for effect in filter(None, (fx, enhance)):
+                for effect in filter(None, (fx, fx_med, enhance)):
                     effect.close()
                 prev3 = live_bufs = gpu_out = None
                 src_pool.close()
