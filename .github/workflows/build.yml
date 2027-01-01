@@ -22,7 +22,7 @@ jobs:
         if: github.ref_type != 'tag'
         with:
           workspaces: src-tauri
-          save-if: true # temporary, to measure a warm run
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked
         working-directory: src-tauri
       - run: npx --yes @tauri-apps/cli@2.13.1 build
