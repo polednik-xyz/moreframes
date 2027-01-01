@@ -4,6 +4,10 @@ on:
   pull_request:
   push:
     tags: ["v*"]
+# A newer commit on a pull request cancels the older run. Runs on tags each get their own group, so nothing cancels them.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -11,6 +15,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+      # Only later runs of the same pull request start warm. main does not seed the cache, because a run after every merge would cost more time than it saves.
+      # Never for a tag: the released installer is built without a cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          workspaces: src-tauri
       - run: cargo test --locked
         working-directory: src-tauri
       - run: npx --yes @tauri-apps/cli@2.13.1 build
