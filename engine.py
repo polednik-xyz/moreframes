@@ -444,16 +444,38 @@ def png(packed, width, height, center=None):
             + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
 
 
+_shown = None, None  # the last frame `compare` decoded, and what it was decoded from (12 MB at 4K, 25 MB in 10-bit)
+
+
+def shown_frame(info, at, size):
+    """The frame at `at` seconds, raw. The last one is kept, because decoding is most of the preview's wait, and
+    zooming or changing the clean-up level looks at the same frame again.
+    """
+    global _shown
+    command = *decode_command(info, "-ss", f"{at:.3f}")[:-1], "-frames:v", "1", "-"
+    try:
+        file = os.stat(info["path"])
+    except OSError:
+        raise Failed("This frame could not be read.")
+    # The command holds everything that changes the picture. Time and size catch a file replaced under the same name.
+    key = command, file.st_mtime_ns, file.st_size
+    kept, raw = _shown  # read and written as one pair, so two threads cannot mix a frame with another's key
+    if kept != key:
+        raw = bytearray(run(*command))
+        if len(raw) == size:  # a failed read is tried again next time
+            _shown = key, raw
+    if len(raw) != size:
+        raise Failed("This frame could not be read.")
+    return raw
+
+
 def compare(info, enhancer, at, width, height, center):
     """The same frame before and after the enhancer, as two PNGs, and the spot where they differ most.
 
     See `png` for the size and `center`. The spot is [x, y] from 0 to 1, ready to be a `center`.
     """
     import torch.nn.functional as F
-    raw = bytearray(run(*decode_command(info, "-ss", f"{at:.3f}")[:-1], "-frames:v", "1", "-"))
-    if len(raw) != enhancer.source.size:
-        raise Failed("This frame could not be read.")
-    raw_gpu = enhancer.source.load_raw(raw)
+    raw_gpu = enhancer.source.load_raw(shown_frame(info, at, enhancer.source.size))
     after = enhancer.run_gpu(raw_gpu, copy_rgb=True)
     x = unpack(enhancer.source.to_rgb(raw_gpu))[None].float()
     x = F.interpolate(x, after.shape, mode="bicubic").clamp(0, 1023).round().int()[0]
