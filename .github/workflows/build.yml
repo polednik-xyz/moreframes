@@ -3,7 +3,13 @@ name: build
 on:
   pull_request:
   push:
+    # Runs on main save the Rust cache that pull requests start from: a cache saved in one pull request is invisible to the others.
+    branches: [main]
     tags: ["v*"]
+# A newer commit on a pull request cancels the older run. Runs on main and on tags each get their own group, so nothing cancels them.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -11,6 +17,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+      # Never for a tag: the released installer is built without a cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          workspaces: src-tauri
+          save-if: true # temporary, to measure a warm run
       - run: cargo test --locked
         working-directory: src-tauri
       - run: npx --yes @tauri-apps/cli@2.13.1 build
