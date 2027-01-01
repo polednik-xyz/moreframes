@@ -1,4 +1,5 @@
 """Raises the frame rate of a video and cleans up and enlarges its picture, with NVIDIA's video models."""
+import contextlib
 import json
 import math
 import os
@@ -376,6 +377,38 @@ class Colors:
         return a * m + generated * (1 - m)
 
 
+# NVIDIA's runtime unloads with its last effect and is slow to load again, so one small effect stays.
+_keeper, _keeper_lock = None, threading.Lock()
+
+
+def _keep_loaded():
+    global _keeper
+    from nvvfx import ImageEncoding, QualityLevel, VideoSuperRes
+    with _keeper_lock:
+        if _keeper is not None:
+            return
+        fx = None
+        try:
+            fx = VideoSuperRes(quality=QualityLevel.HIGHBITRATE_ULTRA, image_encoding=ImageEncoding.RGB10A2)
+            fx.output_width, fx.output_height = 640, 360
+            fx.load()
+            _keeper = fx
+        except Exception:  # only speed is lost
+            with contextlib.suppress(Exception):
+                if fx is not None:
+                    fx.close()
+
+
+def drop_keeper():
+    """Called after a failure, so that the next attempt can load NVIDIA's runtime from scratch."""
+    global _keeper
+    with _keeper_lock:
+        fx, _keeper = _keeper, None
+        if fx is not None:
+            with contextlib.suppress(Exception):
+                fx.close()
+
+
 class Enhancer:
     """Cleans up and enlarges raw frames with NVIDIA Video Super Resolution, before any frames are generated.
 
@@ -398,6 +431,8 @@ class Enhancer:
         except Exception as e:
             self.close()
             raise Failed(f"The graphics card could not start the clean-up model. ({e})") from e
+        if self.effects:
+            _keep_loaded()
 
     def run_gpu(self, raw_gpu, copy_rgb=False):
         import torch
@@ -559,9 +594,11 @@ class Job:
             self.note("cancelled")
             self.state = "cancelled"
         except Failed as e:
+            drop_keeper()
             self.note(f"error: {e}")
             self.state, self.message = "error", str(e)
         except Exception as e:  # anything unexpected still has to reach the window
+            drop_keeper()
             self.note(f"error: {e!r}")
             self.state, self.message = "error", f"Conversion failed: {e}"
         finally:
