@@ -62,10 +62,14 @@ class Worker:
         with self._model:
             if self._busy():
                 raise engine.Failed("A conversion is running.")
-            if key != self._enhancer_for:
-                self._forget()
-                self._enhancer, self._enhancer_for = engine.Enhancer(info, plan), key
-            pictures, spot = engine.compare(info, self._enhancer, at, width, height, center)
+            try:
+                if key != self._enhancer_for:
+                    self._forget()
+                    self._enhancer, self._enhancer_for = engine.Enhancer(info, plan), key
+                pictures, spot = engine.compare(info, self._enhancer, at, width, height, center)
+            except Exception:
+                engine.drop_keeper()
+                raise
             return {"pictures": [data_url(p) for p in pictures], "spot": spot}
 
     def _forget(self):
