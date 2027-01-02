@@ -25,6 +25,14 @@ export function set(change) {
   localStorage.setItem("settings", JSON.stringify(state.settings));
   emit("settings");
 }
+/** NVIDIA's runtime is slow to load, so that starts as soon as clean-up or a larger size is switched on. */
+let enhancing = false;
+export function preload() {
+  const wanted = !!(state.settings.clean || state.settings.size);
+  if (wanted && !enhancing) engine("preload").catch(() => {}); // the first preview says what is wrong
+  enhancing = wanted;
+}
+on("settings", preload);
 export function show(clip) { state.current = clip; emit("current"); }
 
 export const $ = id => document.getElementById(id);

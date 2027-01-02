@@ -72,6 +72,16 @@ class Worker:
                 raise
             return {"pictures": [data_url(p) for p in pictures], "spot": spot}
 
+    def preload(self):
+        """The window calls this when clean-up or a larger size is switched on."""
+        # Never waits, so calls cannot pile up and take every thread. Whoever has the lock loads the model itself.
+        if self._model.acquire(blocking=False):
+            try:
+                if not self._busy():
+                    engine.preload()
+            finally:
+                self._model.release()
+
     def _forget(self):
         if self._enhancer:
             self._enhancer.close()

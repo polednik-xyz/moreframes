@@ -399,6 +399,13 @@ def _keep_loaded():
                     fx.close()
 
 
+def preload():
+    """Loads NVIDIA's runtime before it is needed. Only speed depends on it, so nothing is reported."""
+    # Do not import torch here first: a preview asked for during loading would then wait longer than without this.
+    with contextlib.suppress(Exception):
+        _keep_loaded()
+
+
 def drop_keeper():
     """Called after a failure, so that the next attempt can load NVIDIA's runtime from scratch."""
     global _keeper
