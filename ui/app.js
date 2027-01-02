@@ -1,5 +1,5 @@
 /* Starts the app: the setup screen on first run, then the workspace. */
-import { $, appWindow, emit, engine, fileName, invoke, listen, show, state, toast } from "./core.js";
+import { $, appWindow, emit, engine, fileName, invoke, listen, preload, show, state, toast } from "./core.js";
 import * as shell from "./shell.js";
 import * as setup from "./setup.js";
 import * as stage from "./stage.js";
@@ -28,7 +28,7 @@ export const pick = async () => add(await invoke("pick"));
 async function work(files) {
   const open = () => { $("setup").hidden = true; $("work").hidden = false; emit("clips"); emit("current"); };
   if (!$("setup").hidden) await document.startViewTransition(open).updateCallbackDone; else open();
-  shell.system(); add(files);
+  shell.system(); preload(); add(files); // only now: during setup the engine must not run
 }
 
 const hello = await invoke("hello");
